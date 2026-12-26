@@ -1452,8 +1452,9 @@ pub fn prepare_cast_media(
         args.push("-hls_segment_type"); args.push("mpegts")
         args.push("-hls_segment_filename"); args.push(std.path.join(hls_dir, "seg_%05d.ts"))
     }
-    // ffmpeg says there which formats these are, as the TV has to be told.
-    if inside is .Some(_) { args.push("-master_pl_name"); args.push(FORMATS_LIST.clone()) }
+    // ffmpeg says there which formats these are, as the TV has to be told. Of what it only copies it does so at the very end of the film,
+    // unless it is told how many bits there are.
+    if inside is .Some(_) { for word in ["-b:v", "8000k", "-b:a", "256k", "-master_pl_name", FORMATS_LIST] { args.push(word.clone()) } }
     args.push(m3u8_path.clone())
 
     let (program, args) = fenced(ff, move args, fence_dir)

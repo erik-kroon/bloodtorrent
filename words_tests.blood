@@ -6,6 +6,8 @@ const FILM: str = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-PL
 test "the TV is given the formats that ffmpeg says, and the subtitles beside them" {
     let list = with_words("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=79,CODECS=\"avc1.640028,mp4a.40.2\"\nfilm.m3u8\n\n", "The \"best\" ones", "eng")
     assert list == "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"words\",NAME=\"The 'best' ones\",LANGUAGE=\"eng\",DEFAULT=YES,AUTOSELECT=YES,URI=\"words.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=79,CODECS=\"avc1.640028,mp4a.40.2\",SUBTITLES=\"words\"\nfilm.m3u8\n"
+    // It says nothing of them, or not yet.
+    for formats in ["", "#EXTM3U\n#EXT-X-VERSION:6\n"] { assert with_words(formats, "", "").ends_with("NAME=\"Subtitles\",LANGUAGE=\"und\",DEFAULT=YES,AUTOSELECT=YES,URI=\"words.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,SUBTITLES=\"words\"\nfilm.m3u8\n") }
 }
 
 test "their list has a part for each one of the picture, and ends when that ends" {
