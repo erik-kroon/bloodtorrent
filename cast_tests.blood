@@ -13,3 +13,21 @@ test "the keyframe that ffprobe prints is taken when it can be one, and the plac
     assert keyframe_said("700.0\n", 600.0) == 600.0 && keyframe_said("12.0\n", 600.0) == 600.0
     assert format_f64_3(596.434333) == "596.434" && format_f64_3(0.0) == "0.000" && format_f64_3(60.0005) == "60.001"
 }
+
+test "a jump needs a new list when it goes to before the one that is there, or further than that goes by now" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "torr")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let sess = CastSession.empty(0u16)
+        // A file that is sent as it is.
+        assert sess.list_has(5000.0)
+        sess.hls_dir = dir.path().clone()
+        sess.offset = 600.0
+        let list = std.path.join(dir.path(), "stream.m3u8")
+        std.sys.Fs.write(list, std.bytes.of_str("#EXTM3U\n#EXTINF:4.0,\nseg_00000.ts\n#EXTINF:6.0,\nseg_00001.ts\n"))?
+        assert sess.list_has(600.0) && sess.list_has(606.0) && !sess.list_has(607.0) && !sess.list_has(5000.0) && !sess.list_has(590.0)
+        // All of it is there, so a TV that goes further is at the end.
+        std.sys.Fs.write(list, std.bytes.of_str("#EXTM3U\n#EXTINF:4.0,\nseg_00000.ts\n#EXT-X-ENDLIST\n"))?
+        assert sess.list_has(5000.0) && !sess.list_has(590.0)
+    }
+}

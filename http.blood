@@ -1676,6 +1676,7 @@ priv fn send_to_tv(
         s.device_name = dev.name.clone()
         s.device_ip = dev.ip.clone()
         s.device_port = dev.port
+        s.source_key = ""
         s.media_file_path = ""
         s.hls_dir = ""
         old
@@ -1816,6 +1817,14 @@ priv fn send_to_tv(
         if ours { want_cast_srv.with { a => a.store(false, std.sync.Ordering.Release) } }
         return .Err("provide torrent_id or file_path")
     }
+
+    // From here on a jump knows what to send again.
+    std.sync.Shared.with_mutex(cast_state, { mut s =>
+        if s.token == token {
+            s.source_kind = source_kind.clone()
+            s.source_key = source_key.clone()
+        }
+    })
 
     let start_secs = match explicit_start {
         .Some(v) => v,
@@ -1986,10 +1995,18 @@ pub fn exec_cast_control(
         }
     }
     let ddir = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.download_dir.clone() })
-    // A film sent from its middle has a list that begins there. A jump into it is a time of the list; one to before it needs a new
-    // list, which begins at the place jumped to.
-    if action == "seek" && sess.active && sess.offset > 0.0 && (val_f ?? 0.0) + 0.5 < sess.offset {
-        return exec_cast_play(std.bytes.of_str(again_from(sess, ip, port, val_f ?? 0.0)), ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
+    // A list begins where the film was sent from, and grows as ffmpeg gets on. A jump into it is a time of the list; one to before it,
+    // or further than it goes by now, gets a new list from there. So does one while the film is still getting ready.
+    if action == "seek" && sess.active {
+        let loading = sess.state == "LOADING"
+        // Which film it is that gets ready is not known yet, so there is nothing to jump in.
+        if loading && sess.source_key.is_empty() { return .Ok(sess.to_json()) }
+        let to = std.f64.max(val_f ?? 0.0, 0.0)
+        if loading || !sess.list_has(to) {
+            // From the very end there is nothing left to make a list of.
+            let from = if sess.duration > 10.0 { std.f64.min(to, sess.duration - 5.0) } else { to }
+            return exec_cast_play(std.bytes.of_str(again_from(sess, ip, port, from)), ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
+        }
     }
     let told: Option<f64> = if action == "seek" { .Some(std.f64.max((val_f ?? 0.0) - sess.offset, 0.0)) } else { val_f }
     match torr.cast.cast_remote_control(ip, port, action, told, val_u) {
@@ -2596,7 +2613,7 @@ priv fn load_ui_html(home_dir: str) -> str needs { std.sys.Fs, std.sys.Process }
 }
 
 /// What `exec_cast_play` is asked to send the film of `sess` again with, from `secs` into it, to the TV at `ip` and `port`: for a
-/// jump to before where its list begins.
+/// jump to where its list does not go.
 priv fn again_from(sess: torr.cast.CastSession, ip: str, port: u16, secs: f64) -> str {
     let out = std.bytes.Bytes.new()
     let words = sess.source_key.split(":")
@@ -2608,6 +2625,8 @@ priv fn again_from(sess: torr.cast.CastSession, ip: str, port: u16, secs: f64) -
         out.push_str("{\"file_path\":")
         torr.sys.push_json_str(mut out, sess.source_key)
     }
+    out.push_str(",\"device\":")
+    torr.sys.push_json_str(mut out, sess.device_name)
     out.push_str(",\"device_ip\":")
     torr.sys.push_json_str(mut out, ip)
     out.push_str(",\"device_port\":$port,\"start_secs\":${torr.cast.format_f64_3(secs)}")

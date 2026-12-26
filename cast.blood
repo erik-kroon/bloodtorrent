@@ -1433,6 +1433,15 @@ pub fn prepare_cast_media(
     })
 }
 
+/// Whether the TV finds the film at `secs` in the list that it plays, with a segment to go on from there. A file that is sent as it is
+/// has all of it.
+pub fn CastSession.list_has(sess: CastSession, secs: f64) -> bool needs { std.sys.Fs } {
+    if sess.hls_dir.is_empty() { return true }
+    if secs + 0.5 < sess.offset { return false }
+    let (_, long, ended) = inspect_m3u8(std.path.join(sess.hls_dir, "stream.m3u8"))
+    ended || secs + 4.0 <= sess.offset + long
+}
+
 /// Save a resume position (seconds) for `source_key` in `<download_dir>/.torr-state/resume.txt`.
 pub fn save_resume_pos(download_dir: str, source_key: str, pos_secs: f64) needs { std.sys.Fs } {
     if source_key.is_empty() || pos_secs < 5.0 { return }
