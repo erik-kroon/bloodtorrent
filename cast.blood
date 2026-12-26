@@ -36,7 +36,7 @@ pub struct Captions {
     pub language: str
     // WebVTT in the time of the film.
     pub text: str = ""
-    // Or the place of a track among all subtitle tracks of the file, which ffmpeg then cuts into the list beside the picture.
+    // Or the place of a track among all subtitle tracks of the file, which is cut into the list beside the picture: see words.blood.
     pub inside: Option<u32> = .None
     // How many seconds later than the film says those inside it are shown.
     pub shift: f64 = 0.0
@@ -88,6 +88,7 @@ pub struct CastSession {
     pub hls_dir: str            // non-empty for instant-start HLS Event (.m3u8 + .ts/.m4s segments)
     pub hls_fmp4: bool          // true for 10-bit HEVC fMP4 HLS, false for MPEG-TS HLS
     pub ffmpeg_pid: i32         // background HLS ffmpeg process group leader PID (>0 while active)
+    pub words_pid: i32 = 0i32   // and that of the one that reads the subtitles from inside the film
     pub hls_cleanup_dir: str    // temporary HLS directory removed on stop / switch / shutdown
     pub proxy_path: str         // fallback proxy path if ffmpeg unavailable
     pub cast_port: u16
@@ -147,6 +148,9 @@ pub fn CastSession.take_status(mut sess: CastSession, ms: MediaStatusInfo) {
 pub fn cleanup_session_media(sess: CastSession) needs { std.sys.Fs, torr.sys.OsExt } {
     if sess.ffmpeg_pid > 1i32 {
         torr.sys.OsExt.cast_kill_pgroup(sess.ffmpeg_pid)
+    }
+    if sess.words_pid > 1i32 {
+        torr.sys.OsExt.cast_kill_pgroup(sess.words_pid)
     }
     if !sess.hls_cleanup_dir.is_empty() {
         let _ = try { std.sys.Fs.remove_tree(sess.hls_cleanup_dir)?; true } catch { _ => false }
@@ -1003,6 +1007,7 @@ pub struct PreparedCastMedia {
     pub hls_fmp4: bool
     pub hls_cleanup_dir: str
     pub ffmpeg_pid: i32
+    pub words_pid: i32 = 0i32
     pub remuxed: bool
     pub video_codec: str
     pub duration_secs: f64
@@ -1382,7 +1387,7 @@ pub fn prepare_cast_media(
 
     let caps = probe_ffmpeg_caps(ff)
     let use_fmp4 = probe.video_codec == "hevc"
-    // With subtitles from inside the film, the list that the TV is given names two others: the picture with its sound, and them.
+    // With subtitles from inside the film, the list that the TV is given names two others: this one, and theirs. See words.blood.
     let m3u8_path = std.path.join(hls_dir, if inside is .Some(_) { FILM_LIST } else { "stream.m3u8" })
     // A film sent from its middle gets a list that begins there, at the keyframe where ffmpeg begins when it seeks: the TV plays at once,
     // and nothing before that place has to come first. Its 0:00 is that time of the film, and the subtitles are timed from there too.
@@ -1403,13 +1408,7 @@ pub fn prepare_cast_media(
     args.push("-i"); args.push(input_target.clone())
     args.push("-map"); args.push("0:v:0")
     args.push("-map"); args.push("0:a:$sound?")
-    if inside is .Some(k) {
-        args.push("-map"); args.push("0:s:$k")
-        args.push("-c:s"); args.push("webvtt")
-        // A line can be minutes after the one before, and nothing waits for it.
-        args.push("-max_interleave_delta"); args.push("500000")
-    } else { args.push("-sn") }
-    args.push("-dn")
+    args.push("-sn"); args.push("-dn")
     args.push("-max_muxing_queue_size"); args.push("1024")
 
     if probe.video_codec == "hevc" {
@@ -1448,16 +1447,14 @@ pub fn prepare_cast_media(
     if use_fmp4 {
         args.push("-hls_segment_type"); args.push("fmp4")
         args.push("-hls_fmp4_init_filename"); args.push("init.mp4")
-        args.push("-hls_segment_filename"); args.push(std.path.join(hls_dir, if inside is .Some(_) { "seg_%v_%05d.m4s" } else { "seg_%05d.m4s" }))
+        args.push("-hls_segment_filename"); args.push(std.path.join(hls_dir, "seg_%05d.m4s"))
     } else {
         args.push("-hls_segment_type"); args.push("mpegts")
-        args.push("-hls_segment_filename"); args.push(std.path.join(hls_dir, if inside is .Some(_) { "seg_%v_%05d.ts" } else { "seg_%05d.ts" }))
+        args.push("-hls_segment_filename"); args.push(std.path.join(hls_dir, "seg_%05d.ts"))
     }
-    if inside is .Some(_) {
-        args.push("-master_pl_name"); args.push("stream.m3u8")
-        args.push("-var_stream_map"); args.push(if probe.audio_codec.is_empty() { "v:0,s:0,sgroup:subs" } else { "v:0,a:0,s:0,sgroup:subs" })
-        args.push(std.path.join(hls_dir, "list_%v.m3u8"))
-    } else { args.push(m3u8_path.clone()) }
+    // ffmpeg says there which formats these are, as the TV has to be told.
+    if inside is .Some(_) { args.push("-master_pl_name"); args.push(FORMATS_LIST.clone()) }
+    args.push(m3u8_path.clone())
 
     let (program, args) = fenced(ff, move args, fence_dir)
     let cmd = std.sys.Command {
@@ -1492,6 +1489,8 @@ pub fn prepare_cast_media(
         },
     }
 
+    let words_pid: i32 = match inside { .Some(k) => read_words(ff, input_target, k, offset, hls_dir), .None => 0i32 }
+
     // Wait for the first HLS segments, typically 0.2 s to 1.5 s. The list begins where the film is sent from, so that is all.
     let start_ns = std.perf.now_ns()
     let wait_limit_ns: u64 = 20_000_000_000u64
@@ -1513,6 +1512,7 @@ pub fn prepare_cast_media(
 
     if !ready {
         torr.sys.OsExt.cast_kill_pgroup(ff_pid)
+        if words_pid > 1i32 { torr.sys.OsExt.cast_kill_pgroup(words_pid) }
         let _ = try { std.sys.Fs.remove_tree(hls_dir)?; true } catch { _ => false }
         return .Err("video stream did not buffer in time (waiting for torrent pieces or codec error)")
     }
@@ -1525,23 +1525,12 @@ pub fn prepare_cast_media(
         hls_fmp4: use_fmp4,
         hls_cleanup_dir: move hls_dir,
         ffmpeg_pid: ff_pid,
+        words_pid,
         remuxed: true,
         video_codec: if probe.video_codec.is_empty() { "h264" } else { probe.video_codec },
         duration_secs: probe.duration_secs,
         subtitles: move subs,
     })
-}
-
-/// The list of the picture and its sound, when the one that the TV is given names that and the subtitles.
-priv const FILM_LIST: str = "list_0.m3u8"
-
-/// A part of the subtitles from inside a film as the TV gets it. ffmpeg times the lines from the beginning of the list, and a transport
-/// stream begins at 1.4 s of its own clock, which the TV has to be told. `shift` is `Captions.shift`.
-pub fn captions_part(text: str, stream: bool, shift: f64) -> str {
-    let begins: u64 = if stream { 126_000u64 } else { 0u64 }
-    let clock = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:$begins,LOCAL:00:00:00.000\n"
-    let moved = if shift == 0.0 { text.clone() } else { shift_vtt(text, -shift) }
-    if moved.starts_with("WEBVTT\n") { "$clock${moved[7..]}" } else { moved }
 }
 
 /// Whether the TV finds the film at `secs` in the list that it plays, with a segment to go on from there. A file that is sent as it is
@@ -1717,7 +1706,7 @@ priv fn serve_cast_conn(
     cast_state: std.sync.Shared<std.sync.Mutex<CastSession>>,
     local_api_bind: str,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
+) needs { torr.sys.OsExt, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     defer std.sys.Net.close_quiet(move cfd)
 
     torr.sys.tune_tcp_socket(cfd.borrow().raw_fd(), 262144i32, 4194304i32)
@@ -1795,17 +1784,17 @@ priv fn serve_cast_conn(
 
         // HLS assets (`/cast/<token>/stream.m3u8`, `init.mp4`, `seg_XXXXX.ts`, `seg_XXXXX.m4s`)
         if !sess.hls_dir.is_empty() {
-            // A part of the subtitles from inside the film.
-            if asset.starts_with("list_") && asset.ends_with(".vtt") {
-                let part = try { std.sys.Fs.read_text(std.path.join(sess.hls_dir, asset))? } catch {
-                    _ => {
-                        let _ = torr.http.send_response(cfd, 404u16, "Not Found", "text/plain", CORS_HEADERS, b"no such part")
-                        break
-                    },
+            // The subtitles from inside the film: the list that names them, their own list, and its parts.
+            if sess.captions is .Some(c) && c.inside is .Some(_) && (asset == "stream.m3u8" || asset == WORDS_LIST || asset.ends_with(".vtt")) {
+                let is_part = asset.ends_with(".vtt")
+                let said = if asset == "stream.m3u8" { list_with_words(sess) } else if is_part { words_part(sess, asset) } else { words_list(sess) }
+                if said.is_empty() {
+                    let _ = torr.http.send_response(cfd, 404u16, "Not Found", "text/plain", CORS_HEADERS, b"no such part")
+                    break
                 }
-                let shift = match sess.captions { .Some(c) => c.shift, .None => 0.0 }
-                let said = if req.method == "HEAD" { "" } else { captions_part(part, !sess.hls_fmp4, shift) }
-                if !torr.http.send_response(cfd, 200u16, "OK", "text/vtt; charset=utf-8", "${CORS_HEADERS}Cache-Control: no-cache\r\n", std.bytes.of_str(said)) || want_close { break }
+                let body = if req.method == "HEAD" { "" } else { said }
+                let kind = if is_part { "text/vtt; charset=utf-8" } else { "application/vnd.apple.mpegurl" }
+                if !torr.http.send_response(cfd, 200u16, "OK", kind, "${CORS_HEADERS}Cache-Control: no-cache, no-store\r\n", std.bytes.of_str(body)) || want_close { break }
                 continue
             }
             if asset.ends_with(".m3u8") {
@@ -1908,7 +1897,7 @@ pub fn run_cast_http_server(
     local_http_port: std.sync.Shared<std.sync.Atomic<u64>>,
     want_cast_srv: std.sync.Shared<std.sync.Atomic<bool>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+) needs { torr.sys.OsExt, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
     let apoll = try { std.sys.Poll.open()? } catch { _ => return }
     defer { std.sys.Poll.close(mut apoll) ?? () }
 
@@ -2088,7 +2077,7 @@ priv fn cast_worker_loop(
     cast_state: std.sync.Shared<std.sync.Mutex<CastSession>>,
     local_http_port: std.sync.Shared<std.sync.Atomic<u64>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
+) needs { torr.sys.OsExt, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         let raw_c = try { rx.recv()? } catch { _ => break }
         let cfd = std.os.from_raw(raw_c)
@@ -2185,13 +2174,13 @@ priv fn push_shifted_block(mut out: std.bytes.Bytes, block: [str], offset: f64) 
 }
 
 /// The seconds of a WebVTT time: "01:02:03.456" or "02:03.456".
-priv fn vtt_seconds(t: str) -> f64 {
+fn vtt_seconds(t: str) -> f64 {
     let total: f64 = 0.0
     for part in t.split(":") { total = total * 60.0 + ((try std.num.parse_f64(part.trim())).ok() ?? 0.0) }
     total
 }
 
-priv fn vtt_time(secs: f64) -> str {
+fn vtt_time(secs: f64) -> str {
     let ms = (secs * 1000.0).round().to_i64()
     let (h, m, s, f) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
     "${two(h)}:${two(m)}:${two(s)}.${"${1000 + f}"[1..]}"

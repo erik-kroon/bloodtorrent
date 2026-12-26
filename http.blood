@@ -1568,6 +1568,7 @@ pub fn dispatch_http(
                                 sess.active = false
                                 sess.state = "IDLE"
                                 sess.ffmpeg_pid = 0i32
+                                sess.words_pid = 0i32
                                 sess.hls_dir = ""
                                 sess.hls_cleanup_dir = ""
                                 want_cast_srv.with { a => a.store(false, std.sync.Ordering.Release) }
@@ -1663,6 +1664,7 @@ priv fn send_to_tv(
         let old = s.clone()
         s.token = token.clone()
         s.ffmpeg_pid = 0i32
+        s.words_pid = 0i32
         s.hls_cleanup_dir = ""
         // Whoever asks from now on hears that something is getting ready, and nothing of what was there before: neither that it
         // is over, nor how far it was.
@@ -1907,6 +1909,7 @@ priv fn send_to_tv(
         hls_dir: move prep.hls_dir,
         hls_fmp4: prep.hls_fmp4,
         ffmpeg_pid: prep.ffmpeg_pid,
+        words_pid: prep.words_pid,
         hls_cleanup_dir: move prep.hls_cleanup_dir,
         proxy_path: "",
         cast_port,
@@ -1951,6 +1954,7 @@ priv fn send_to_tv(
             sess.active = false
             sess.state = "IDLE"
             sess.ffmpeg_pid = 0i32
+            sess.words_pid = 0i32
             sess.hls_dir = ""
             sess.hls_cleanup_dir = ""
             sess.last_error = .Some(reason.clone())
@@ -2064,6 +2068,7 @@ pub fn exec_cast_control(
                 sess.active = false
                 sess.state = "IDLE"
                 sess.ffmpeg_pid = 0i32
+                sess.words_pid = 0i32
                 sess.hls_dir = ""
                 sess.hls_cleanup_dir = ""
                 // Immediately tear down the ephemeral LAN Cast listener -> back to 0 open LAN ports!

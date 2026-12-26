@@ -1,0 +1,144 @@
+/// The subtitles inside a film, for a TV that plays it from a list. An ffmpeg of their own reads them, and the engine cuts what it has read
+/// into parts beside those of the picture. ffmpeg can do both at once, but then it writes nothing of the picture before the first line,
+/// and that can be minutes into the film.
+namespace torr.cast
+
+/// The list of the picture and its sound, the one in which ffmpeg says their formats, and that of the subtitles.
+const FILM_LIST: str = "film.m3u8"
+const FORMATS_LIST: str = "formats.m3u8"
+const WORDS_LIST: str = "words.m3u8"
+/// What ffmpeg has read of them, in the time of the film.
+priv const WORDS_FILE: str = "words.vtt"
+
+/// How old a part of the picture is, at least, before its lines are taken to be all there. Both readers wait for the same bytes, and the
+/// one that reads the lines has less to do.
+priv const SETTLED_MS: i64 = 1200i64
+
+/// Begin to read the subtitle track `place` of `input`, from `offset` seconds on. The process, or 0 when it did not start: then the film
+/// plays without them.
+fn read_words(ffmpeg: str, input: str, place: u32, offset: f64, dir: str) -> i32 needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = ["-y", "-v", "error", "-nostdin"]
+    if input.starts_with("http://") { args.push("-reconnect"); args.push("1"); args.push("-reconnect_streamed"); args.push("1"); args.push("-reconnect_delay_max"); args.push("2") }
+    // The times stay those of the film.
+    args.push("-copyts")
+    if offset > 0.0 { args.push("-ss"); args.push(format_f64_3(offset + 0.2)) }
+    let rest: [str; 17] = ["-i", input.clone(), "-map", "0:s:$place", "-vn", "-an", "-dn", "-c:s", "webvtt", "-f", "webvtt", "-flush_packets", "1", "-max_muxing_queue_size", "1024", "-nostats", std.path.join(dir, WORDS_FILE)]
+    for a in rest { args.push(a.clone()) }
+    let (program, all) = fenced(ffmpeg, move args, real_folder(dir))
+    let cmd = std.sys.Command { program, args: move all, cwd: "", stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, timeout_ns: 0u64 }
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return 0i32 }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(p) => p.to_i32(),
+        .Err(err) => {
+            let std.sys.IoDetachError { child: ch, error: _ } = move err
+            std.sys.IoChild.abort(move ch)
+            0i32
+        },
+    }
+}
+
+/// What the TV is given: the list of `formats` that ffmpeg made, and the subtitles beside it.
+pub fn with_words(formats: str, name: str, language: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in formats.lines() {
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            // What stands in quotes there ends at the next one.
+            let plain = name.replace("\"", "'").replace("\n", " ").replace("\r", " ")
+            let code = language.replace("\"", "").replace("\n", "").replace("\r", "")
+            out.push_str("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"words\",NAME=\"${if plain.is_empty() { "Subtitles" } else { plain }}\",LANGUAGE=\"${if code.is_empty() { "und" } else { code }}\",DEFAULT=YES,AUTOSELECT=YES,URI=\"$WORDS_LIST\"\n")
+            out.push_str("$line,SUBTITLES=\"words\"\n")
+        } else if !line.is_empty() { out.push_str("$line\n") }
+    }
+    out.to_str() ?? ""
+}
+
+/// The list of the subtitles: a part for each one in the list of the picture, as long as that.
+pub fn words_beside(film: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in film.lines() {
+        if line.is_empty() || line.starts_with("#EXT-X-MAP") || line == "#EXT-X-INDEPENDENT-SEGMENTS" { continue }
+        if line.starts_with("#") { out.push_str("$line\n"); continue }
+        if part_number(line) is .Some(n) { out.push_str("words_$n.vtt\n") }
+    }
+    out.to_str() ?? ""
+}
+
+/// The number in "seg_00012.ts" or "words_12.vtt".
+pub fn part_number(name: str) -> Option<u64> {
+    let halves = name.split("_")
+    if halves.len() != 2 { return .None }
+    try { Option<u64>.Some(std.num.parse_u64(halves[1].split(".")[0])?) } catch { _ => .None }
+}
+
+/// From when to when the part `n` of a list goes, in seconds from where that begins.
+pub fn part_span(film: str, n: u64) -> Option<(f64, f64)> {
+    let (at, long): (f64, f64) = (0.0, 0.0)
+    for line in film.lines() {
+        if line.starts_with("#EXTINF:") { long = (try std.num.parse_f64(line[8..].clone().split(",")[0].trim())).ok() ?? 0.0 }
+        if line.is_empty() || line.starts_with("#") { continue }
+        if part_number(line) == .Some(n) { return .Some((at, at + long)) }
+        at += long
+        long = 0.0
+    }
+    .None
+}
+
+/// The lines of `words`, in the time of the film, that are shown between `span.0` and `span.1` of a list that begins at `offset`, each
+/// `shift` seconds later than it says. One that goes on into the next part is in both, which is how a TV expects it.
+///
+/// `stream`: the picture is in transport streams, whose clock begins at 1.4 s, and the TV has to be told. Its first frame can be a frame or
+/// two after that, by which the lines are then early. Nobody sees that.
+pub fn lines_of_part(words: str, span: (f64, f64), offset: f64, shift: f64, stream: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let begins: u64 = if stream { 126_000u64 } else { 0u64 }
+    out.push_str("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:$begins,LOCAL:00:00:00.000\n\n")
+    for block in words.replace("\r", "").split("\n\n") {
+        let rows = block.trim().split("\n")
+        let at = rows.find_index({ r => r.contains("-->") })
+        let .Some(i) = at else { continue }
+        if i + 1u64 >= rows.len() { continue }
+        let halves = rows[i].split("-->")
+        let (from, to) = (vtt_seconds(halves[0].trim()) - offset + shift, vtt_seconds(halves[1].trim().split(" ")[0]) - offset + shift)
+        if to <= 0.0 || to <= span.0 || from >= span.1 { continue }
+        out.push_str("${vtt_time(std.f64.max(from, 0.0))} --> ${vtt_time(to)}\n")
+        for r in rows[i + 1u64..] { out.push_str(r); out.push_str("\n") }
+        out.push_str("\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// When the last line begins that was read, in the time of the film.
+priv fn read_until(words: str) -> f64 {
+    let last: f64 = 0.0
+    for row in words.lines() { if row.contains("-->") { last = vtt_seconds(row.split("-->")[0].trim()) } }
+    last
+}
+
+// ---- what the TV asks for
+
+fn list_with_words(sess: CastSession) -> str needs { std.sys.Fs } {
+    let .Some(c) = sess.captions else { return "" }
+    with_words(try { std.sys.Fs.read_text(std.path.join(sess.hls_dir, FORMATS_LIST))? } catch { _ => return "" }, c.name, c.language)
+}
+
+fn words_list(sess: CastSession) -> str needs { std.sys.Fs } { words_beside(try { std.sys.Fs.read_text(std.path.join(sess.hls_dir, FILM_LIST))? } catch { _ => return "" }) }
+
+/// The part that `asset` names. For one whose picture was only just made it waits a moment, until its lines are read too.
+fn words_part(sess: CastSession, asset: str) -> str needs { std.sys.Fs, std.sys.Clock, torr.sys.OsExt } {
+    let .Some(c) = sess.captions else { return "" }
+    let .Some(n) = part_number(asset) else { return "" }
+    let list = try { std.sys.Fs.read_text(std.path.join(sess.hls_dir, FILM_LIST))? } catch { _ => return "" }
+    let .Some(span) = part_span(list, n) else { return "" }
+    let number = "${100000u64 + n}"
+    let picture = std.path.join(sess.hls_dir, "seg_${number[1..]}.${if sess.hls_fmp4 { "m4s" } else { "ts" }}")
+    loop {
+        // None yet is no failure: the first line may come late.
+        let words = try { std.sys.Fs.read_text(std.path.join(sess.hls_dir, WORDS_FILE))? } catch { _ => "" }
+        let age_ms: i64 = try { (std.time.wall_ns() - std.sys.Fs.stat(picture)?.modified.ns) / 1_000_000i64 } catch { _ => SETTLED_MS }
+        if age_ms >= SETTLED_MS || read_until(words) >= span.1 + sess.offset - c.shift || torr.sys.OsExt.cast_pid_alive(sess.words_pid) == 0i32 {
+            return lines_of_part(words, span, sess.offset, c.shift, !sess.hls_fmp4)
+        }
+        std.time.sleep(std.time.millis(50i64))
+    }
+}

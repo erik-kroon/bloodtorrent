@@ -1,0 +1,30 @@
+/// The subtitles inside a film as the TV gets them: beside the picture, in parts as long as those of the picture.
+namespace torr.cast
+
+const FILM: str = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.500000,\nseg_00000.m4s\n#EXTINF:4.000000,\nseg_00001.m4s\n"
+
+test "the TV is given the formats that ffmpeg says, and the subtitles beside them" {
+    let list = with_words("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=79,CODECS=\"avc1.640028,mp4a.40.2\"\nfilm.m3u8\n\n", "The \"best\" ones", "eng")
+    assert list == "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"words\",NAME=\"The 'best' ones\",LANGUAGE=\"eng\",DEFAULT=YES,AUTOSELECT=YES,URI=\"words.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=79,CODECS=\"avc1.640028,mp4a.40.2\",SUBTITLES=\"words\"\nfilm.m3u8\n"
+}
+
+test "their list has a part for each one of the picture, and ends when that ends" {
+    assert words_beside(FILM) == "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:5.500000,\nwords_0.vtt\n#EXTINF:4.000000,\nwords_1.vtt\n"
+    assert words_beside("$FILM#EXT-X-ENDLIST\n").ends_with("words_1.vtt\n#EXT-X-ENDLIST\n")
+    assert part_span(FILM, 0) == .Some((0.0, 5.5)) && part_span(FILM, 1) == .Some((5.5, 9.5)) && part_span(FILM, 2) is .None
+    assert part_number("words_12.vtt") == .Some(12) && part_number("seg_00012.ts") == .Some(12)
+    for name in ["", "words.vtt", "words_.vtt", "words_x.vtt", "a_b_1.vtt"] { assert part_number(name) is .None }
+}
+
+test "a part has the lines that are shown in it, one that goes on is in the next one too, and the last may still be half written" {
+    let words = "WEBVTT\n\n07:25.850 --> 07:27.500\nI have failed.\n\n07:27.000 --> 07:29.000 line:90%\nTwo\nrows\n\n07:40.000 --> 07:41.000\nLater\n\n07:43.000 --> 07:4"
+    let head = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:126000,LOCAL:00:00:00.000\n\n"
+    // A list that begins at 7:22.
+    assert lines_of_part(words, (0.0, 5.5), 442.0, 0.0, true) == "${head}00:00:03.850 --> 00:00:05.500\nI have failed.\n\n00:00:05.000 --> 00:00:07.000\nTwo\nrows\n\n"
+    assert lines_of_part(words, (5.5, 9.5), 442.0, 0.0, true) == "${head}00:00:05.000 --> 00:00:07.000\nTwo\nrows\n\n"
+    assert lines_of_part(words, (9.5, 13.5), 442.0, 0.0, true) == head
+    // Moved to a later part, and out of the list.
+    assert lines_of_part(words, (5.5, 9.5), 442.0, 1.5, false).contains("00:00:05.350 --> 00:00:07.000\nI have failed.") && lines_of_part(words, (0.0, 5.5), 442.0, -10.0, false).contains("MPEGTS:0,")
+    assert !lines_of_part(words, (0.0, 5.5), 442.0, -10.0, false).contains("failed")
+    for damaged in ["", "WEBVTT", "-->", "a --> b\n\n\n-->\nx"] { assert lines_of_part(damaged, (0.0, 5.5), 442.0, 0.0, true) == head }
+}
