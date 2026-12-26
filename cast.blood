@@ -55,7 +55,7 @@ pub struct CastSession {
     pub title: str
     pub source_kind: str        // "torrent" | "file"
     pub source_key: str         // info_hash or canonical file path
-    pub state: str              // "PLAYING" | "PAUSED" | "BUFFERING" | "IDLE" | "PREPARING"
+    pub state: str              // "PLAYING" | "PAUSED" | "BUFFERING" | "IDLE" | "LOADING"
     pub current_time: f64
     pub duration: f64
     pub volume: f64
@@ -105,6 +105,15 @@ pub fn CastSession.empty(cast_port: u16) -> CastSession {
         cast_port,
         last_error: .None,
     }
+}
+
+/// What the TV says of the media now. Once that is over it knows no time any more, so the last one stays.
+pub fn CastSession.take_status(mut sess: CastSession, ms: MediaStatusInfo) {
+    sess.state = ms.player_state.clone()
+    if ms.player_state == "IDLE" { return }
+    sess.current_time = ms.current_time
+    if ms.duration > sess.duration { sess.duration = ms.duration }
+    sess.active_subtitle = ms.active_subtitle
 }
 
 /// Kill any background HLS `ffmpeg` process group and remove its ephemeral directory.
@@ -366,7 +375,7 @@ priv fn parse_receiver_status(payload: str) -> Option<ReceiverInfo> {
 }
 
 pub struct MediaStatusInfo {
-    pub media_session_id: i64
+    pub media_session_id: i64   // 0 when no media is loaded
     pub player_state: str
     pub idle_reason: str
     pub current_time: f64
@@ -380,7 +389,10 @@ priv fn parse_media_status(payload: str) -> Option<MediaStatusInfo> {
     if mtype != "MEDIA_STATUS" { return .None }
     let cur = std.json.Cursor.new(raw)
     let arr = try { cur.field("status")? } catch { _ => return .None }
-    let s0 = try { arr.index(0u64)? } catch { _ => return .None }
+    // An empty list: no film is there, or none any more. How the last one ended is only told once, when it ends.
+    let s0 = try { arr.index(0u64)? } catch {
+        _ => return .Some(MediaStatusInfo { media_session_id: 0i64, player_state: "IDLE", idle_reason: "", current_time: 0.0, duration: 0.0, active_subtitle: .None }),
+    }
     let msid = try { s0.field("mediaSessionId")?.as_i64()? } catch { _ => 0i64 }
     let pstate = try { s0.field("playerState")?.as_str()? } catch { _ => "IDLE" }
     let ireason = try { s0.field("idleReason")?.as_str()? } catch { _ => "" }
@@ -522,6 +534,16 @@ pub fn cast_load_media(
         return .Err("could not connect to Cast media transport")
     }
 
+    // What the receiver still has from before. It says of that one that it was INTERRUPTED once the new one comes.
+    let previous: i64 = 0i64
+    if !need_launch && cast_send(h, ri.transport_id, NS_MEDIA, "{\"type\":\"GET_STATUS\",\"requestId\":6}") {
+        let until = std.perf.now_ns() + 2_500_000_000u64
+        while std.perf.now_ns() < until {
+            let .Some(msg) = cast_recv(h, ms_until(until)) else { break }
+            if parse_media_status(msg.payload) is .Some(ms) { previous = ms.media_session_id; break }
+        }
+    }
+
     // Build LOAD JSON payload with metadata, HLS hints, crisp WebVTT styling, and resume currentTime.
     let load = std.bytes.Bytes.with_capacity(1536u64)
     load.push_str("{\"type\":\"LOAD\",\"requestId\":3,\"autoplay\":true,\"currentTime\":")
@@ -586,6 +608,7 @@ pub fn cast_load_media(
             return .Err("Chromecast rejected media request")
         }
         if parse_media_status(msg.payload) is .Some(ms) {
+            if ms.media_session_id == previous { continue }
             if ms.player_state == "IDLE" {
                 if ms.idle_reason == "ERROR" {
                     return .Err("Chromecast playback error (check codec or LAN reachability)")
@@ -650,7 +673,8 @@ pub fn cast_remote_control(
     let .Some(ri) = ri_opt else { return .None }
 
     if action == "stop" {
-        if !ri.session_id.is_empty() {
+        // Whatever else runs there by now was started by somebody, and is not ours to end.
+        if ri.app_id == DEFAULT_APP_ID && !ri.session_id.is_empty() {
             let p = std.bytes.Bytes.with_capacity(96u64)
             p.push_str("{\"type\":\"STOP\",\"requestId\":11,\"sessionId\":")
             torr.sys.push_json_str(mut p, ri.session_id)
@@ -690,7 +714,8 @@ pub fn cast_remote_control(
         return .Some((move ri, .None))
     }
 
-    if ri.transport_id.is_empty() {
+    // Another app answers for a film of its own, which would be taken for ours.
+    if ri.app_id != DEFAULT_APP_ID || ri.transport_id.is_empty() {
         return .Some((move ri, .None))
     }
     if !cast_send(h, ri.transport_id, NS_CONN, "{\"type\":\"CONNECT\"}") {
@@ -714,6 +739,7 @@ pub fn cast_remote_control(
         .Some(ms) => ms.media_session_id,
         .None => return .Some((move ri, .None)),
     }
+    if msid == 0i64 { return .Some((move ri, move ms_opt)) }
 
     let cmd_json = if action == "pause" {
         "{\"type\":\"PAUSE\",\"requestId\":14,\"mediaSessionId\":$msid}"

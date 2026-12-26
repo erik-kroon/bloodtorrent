@@ -1545,19 +1545,15 @@ pub fn dispatch_http(
     }
     if m == "GET" && p == "/api/v1/cast/status" {
         let sess = std.sync.Shared.with_mutex(cast_state, { mut s => s.clone() })
-        if sess.active && !sess.device_ip.is_empty() {
+        // Until LOAD is answered, what runs on the TV is still what ran there before, and says nothing about this session.
+        if sess.active && sess.state != "LOADING" && !sess.device_ip.is_empty() {
             if torr.cast.cast_remote_control(sess.device_ip, sess.device_port, "status", .None, .None) is .Some((ri, ms_opt)) {
                 let ddir = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.download_dir.clone() })
                 sess.volume = ri.volume
                 sess.muted = ri.muted
                 match ms_opt {
                     .Some(ms) => {
-                        sess.state = ms.player_state
-                        sess.current_time = ms.current_time
-                        if ms.duration > sess.duration || (sess.duration <= 0.0 && ms.duration > 0.0) {
-                            sess.duration = ms.duration
-                        }
-                        sess.active_subtitle = ms.active_subtitle
+                        sess.take_status(ms)
                         if ms.current_time > 5.0 {
                             torr.cast.save_resume_pos(ddir, sess.source_key, ms.current_time)
                         }
@@ -1641,6 +1637,11 @@ pub fn exec_cast_play(
         s.token = token.clone()
         s.ffmpeg_pid = 0i32
         s.hls_cleanup_dir = ""
+        // Nobody who asks from now on may take the end of the old one for the state of the new one.
+        s.active = false
+        s.state = "IDLE"
+        s.current_time = 0.0
+        s.duration = 0.0
         old
     })
     torr.cast.cleanup_session_media(prev_sess)
@@ -1820,7 +1821,7 @@ pub fn exec_cast_play(
         title: title.clone(),
         source_kind: move source_kind,
         source_key: move source_key,
-        state: "BUFFERING",
+        state: "LOADING",
         current_time: start_secs,
         duration: prep.duration_secs,
         volume: 1.0,
@@ -1953,19 +1954,18 @@ pub fn exec_cast_control(
                 sess.hls_dir = ""
                 sess.hls_cleanup_dir = ""
                 // Immediately tear down the ephemeral LAN Cast listener -> back to 0 open LAN ports!
-                want_cast_srv.with { a => a.store(false, std.sync.Ordering.Release) }
+                let still_ours = std.sync.Shared.with_mutex(cast_state, { mut st => st.token == sess.token })
+                if still_ours { want_cast_srv.with { a => a.store(false, std.sync.Ordering.Release) } }
             } else if ms_opt is .Some(ms) {
-                sess.state = ms.player_state
-                sess.current_time = ms.current_time
-                if ms.duration > sess.duration || (sess.duration <= 0.0 && ms.duration > 0.0) {
-                    sess.duration = ms.duration
-                }
-                sess.active_subtitle = ms.active_subtitle
+                sess.take_status(ms)
                 if ms.current_time > 5.0 {
                     torr.cast.save_resume_pos(ddir, sess.source_key, ms.current_time)
                 }
             }
-            std.sync.Shared.with_mutex(cast_state, { mut st => st = sess.clone() })
+            // A newer Cast request may have come while the TV answered.
+            std.sync.Shared.with_mutex(cast_state, { mut st =>
+                if st.token == sess.token { st = sess.clone() }
+            })
             .Ok(sess.to_json())
         },
         .None => .Err("failed to reach Cast device at $ip:$port"),
