@@ -1826,6 +1826,9 @@ priv fn send_to_tv(
         }
     })
 
+    let sound = (json_u64_field(body, "sound") ?? 0u64).to_u32()
+    std.sync.Shared.with_mutex(cast_state, { mut s => if s.token == token { s.sound = sound } })
+
     let start_secs = match explicit_start {
         .Some(v) => v,
         .None => if is_finished_src { torr.cast.load_resume_pos(ddir, source_key) } else { 0.0 },
@@ -1841,6 +1844,7 @@ priv fn send_to_tv(
         ddir,
         ctx.ffmpeg_path,
         ctx.ffprobe_path,
+        sound,
     ) {
         .Ok(p) => p,
         .Err(e) => {
@@ -1891,6 +1895,7 @@ priv fn send_to_tv(
         proxy_path: "",
         cast_port,
         last_error: .None,
+        sound,
     }
     // Publish session BEFORE calling LOAD (abort cleanly if superseded by a newer Cast request!).
     let published = std.sync.Shared.with_mutex(cast_state, { mut st =>
@@ -2630,6 +2635,7 @@ priv fn again_from(sess: torr.cast.CastSession, ip: str, port: u16, secs: f64) -
     out.push_str(",\"device_ip\":")
     torr.sys.push_json_str(mut out, ip)
     out.push_str(",\"device_port\":$port,\"start_secs\":${torr.cast.format_f64_3(secs)}")
+    if sess.sound > 0u32 { out.push_str(",\"sound\":${sess.sound}") }
     if sess.active_subtitle is .Some(t) { out.push_str(",\"subtitle_track\":$t") }
     out.push_str("}")
     out.to_str() ?? "{}"

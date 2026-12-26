@@ -42,6 +42,8 @@ pub struct MediaProbe {
     pub video_codec: str
     pub audio_codec: str
     pub audio_channels: u32
+    // Every audio track in the order of the file, by its codec and its channels. The two above are the first one's.
+    pub sounds: Vec<(str, u32)> = []
     pub sub_indices: Vec<u32>
     pub sub_names: Vec<str>
     pub sub_langs: Vec<str>
@@ -78,6 +80,8 @@ pub struct CastSession {
     pub last_error: Option<str>
     // Whether the TV has asked this Mac for anything of the film: one behind a firewall never does.
     pub fetched: bool = false
+    // Which audio track it plays, by its place among those of the file.
+    pub sound: u32 = 0u32
 }
 
 pub fn CastSession.empty(cast_port: u16) -> CastSession {
@@ -886,6 +890,7 @@ pub fn probe_media_file(ffprobe_path: str, path: str) -> MediaProbe needs { std.
     let vcodec = ""
     let acodec = ""
     let ach: u32 = 0u32
+    let sounds: Vec<(str, u32)> = []
     let s_idx: Vec<u32> = []
     let s_names: Vec<str> = []
     let s_langs: Vec<str> = []
@@ -903,9 +908,13 @@ pub fn probe_media_file(ffprobe_path: str, path: str) -> MediaProbe needs { std.
                 if cname != "mjpeg" && cname != "png" && cname != "bmp" && cname != "gif" {
                     vcodec = move cname
                 }
-            } else if ctype == "audio" && acodec.is_empty() {
-                acodec = move cname
-                ach = (try { s.field("channels")?.as_u64()? } catch { _ => 2u64 }).to_u32()
+            } else if ctype == "audio" {
+                let channels = (try { s.field("channels")?.as_u64()? } catch { _ => 2u64 }).to_u32()
+                sounds.push((cname.clone(), channels))
+                if acodec.is_empty() {
+                    acodec = move cname
+                    ach = channels
+                }
             } else if ctype == "subtitle" {
                 let is_text = cname == "subrip" || cname == "ass" || cname == "ssa" || cname == "webvtt" || cname == "mov_text" || cname == "srt"
                 if is_text && s_idx.len() < 48u64 {
@@ -925,6 +934,7 @@ pub fn probe_media_file(ffprobe_path: str, path: str) -> MediaProbe needs { std.
         video_codec: move vcodec,
         audio_codec: move acodec,
         audio_channels: ach,
+        sounds: move sounds,
         sub_indices: move s_idx,
         sub_names: move s_names,
         sub_langs: move s_langs,
@@ -1013,6 +1023,7 @@ pub fn prepare_cast_media(
     download_dir: str,
     ffmpeg_opt: Option<str>,
     ffprobe_opt: Option<str>,
+    sound: u32,
 ) -> Result<PreparedCastMedia, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, torr.sys.OsExt } {
     let hls_root = std.path.join(std.path.join(download_dir, torr.catalog.STATE_DIR), "cast-hls")
     let hls_dir = std.path.join(hls_root, token)
@@ -1033,6 +1044,13 @@ pub fn prepare_cast_media(
             }
         },
         .None => MediaProbe { duration_secs: 0.0, video_codec: "", audio_codec: "", audio_channels: 2u32, sub_indices: [], sub_names: [], sub_langs: [] },
+    }
+
+    // The audio track that was asked for is the one that counts from here on. One that is not there is the first.
+    let sound: u64 = if sound.to_u64() < probe.sounds.len() { sound.to_u64() } else { 0u64 }
+    if sound > 0u64 {
+        probe.audio_codec = probe.sounds[sound].0.clone()
+        probe.audio_channels = probe.sounds[sound].1
     }
 
     let low = torr.sys.ascii_lower(if !probe_target.is_empty() { probe_target } else { input_target })
@@ -1251,7 +1269,8 @@ pub fn prepare_cast_media(
         })
     }
 
-    if is_finished && is_mp4 && v_ok && a_ok {
+    // Sent as it is, a TV plays the first audio track.
+    if is_finished && is_mp4 && v_ok && a_ok && sound == 0u64 {
         let cleanup_dir = if subs.is_empty() {
             let _ = try { std.sys.Fs.remove_tree(hls_dir)?; true } catch { _ => false }
             ""
@@ -1313,7 +1332,7 @@ pub fn prepare_cast_media(
     if offset > 0.0 { args.push("-ss"); args.push(format_f64_3(offset + 0.2)) }
     args.push("-i"); args.push(input_target.clone())
     args.push("-map"); args.push("0:v:0")
-    args.push("-map"); args.push("0:a:0?")
+    args.push("-map"); args.push("0:a:$sound?")
     args.push("-sn"); args.push("-dn")
     args.push("-max_muxing_queue_size"); args.push("1024")
 
