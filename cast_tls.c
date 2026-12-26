@@ -17,6 +17,8 @@
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <os/lock.h>
+#include <pthread.h>
+#include <time.h>
 #include <dispatch/dispatch.h>
 #include <Network/Network.h>
 #include <Security/Security.h>
@@ -25,8 +27,22 @@
 
 #define MAX_CAST_CONNS 16
 
+// A connection and what has arrived on it. Network.framework cannot take back a receive, so one that outlives its caller's
+// time limit still completes later: its bytes go here, never into the caller's memory, and wait for the next caller.
+typedef struct {
+    nw_connection_t conn;
+    int32_t refs;          // guarded by g_cast_lock: the table, each caller, and the receive that is under way
+    pthread_mutex_t mu;    // guards everything below
+    pthread_cond_t arrived;
+    uint8_t *bytes;
+    size_t len;
+    size_t cap;
+    bool receiving;        // at most one receive is under way
+    bool ended;            // nothing comes any more
+} CastLine;
+
 static os_unfair_lock g_cast_lock = OS_UNFAIR_LOCK_INIT;
-static nw_connection_t g_cast_conns[MAX_CAST_CONNS];
+static CastLine *g_cast_lines[MAX_CAST_CONNS];
 static dispatch_queue_t g_cast_queue = NULL;
 
 static dispatch_queue_t cast_queue(void) {
@@ -35,6 +51,24 @@ static dispatch_queue_t cast_queue(void) {
         g_cast_queue = dispatch_queue_create("ly.il.torr.cast.tls", DISPATCH_QUEUE_CONCURRENT);
     });
     return g_cast_queue;
+}
+
+static void cast_line_retain(CastLine *line) {
+    os_unfair_lock_lock(&g_cast_lock);
+    line->refs++;
+    os_unfair_lock_unlock(&g_cast_lock);
+}
+
+static void cast_line_release(CastLine *line) {
+    os_unfair_lock_lock(&g_cast_lock);
+    int32_t left = --line->refs;
+    os_unfair_lock_unlock(&g_cast_lock);
+    if (left > 0) return;
+    nw_release(line->conn);
+    pthread_cond_destroy(&line->arrived);
+    pthread_mutex_destroy(&line->mu);
+    free(line->bytes);
+    free(line);
 }
 
 int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t port, int32_t timeout_ms) {
@@ -101,6 +135,11 @@ int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t 
 
     dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
     long timed_out = dispatch_semaphore_wait(sem, dl);
+    if (timed_out != 0 && !__sync_bool_compare_and_swap(&signaled, 0, 1)) {
+        // The handler was first after all and is about to signal: the semaphore has to outlive that.
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        timed_out = 0;
+    }
     nw_connection_set_state_changed_handler(conn, NULL);
     dispatch_release(sem);
 
@@ -110,11 +149,22 @@ int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t 
         return -1;
     }
 
+    CastLine *line = calloc(1, sizeof(CastLine));
+    if (!line) {
+        nw_connection_cancel(conn);
+        nw_release(conn);
+        return -1;
+    }
+    line->conn = conn;
+    line->refs = 1;
+    pthread_mutex_init(&line->mu, NULL);
+    pthread_cond_init(&line->arrived, NULL);
+
     int32_t handle = -1;
     os_unfair_lock_lock(&g_cast_lock);
     for (int32_t i = 0; i < MAX_CAST_CONNS; i++) {
-        if (g_cast_conns[i] == NULL) {
-            g_cast_conns[i] = conn;
+        if (g_cast_lines[i] == NULL) {
+            g_cast_lines[i] = line;
             handle = i + 1;
             break;
         }
@@ -123,103 +173,140 @@ int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t 
 
     if (handle < 0) {
         nw_connection_cancel(conn);
-        nw_release(conn);
+        cast_line_release(line);
     }
     return handle;
 }
 
-static nw_connection_t cast_get_conn(int32_t handle) {
+static CastLine *cast_line_get(int32_t handle) {
     if (handle <= 0 || handle > MAX_CAST_CONNS) return NULL;
     os_unfair_lock_lock(&g_cast_lock);
-    nw_connection_t conn = g_cast_conns[handle - 1];
-    if (conn) nw_retain(conn);
+    CastLine *line = g_cast_lines[handle - 1];
+    if (line) line->refs++;
     os_unfair_lock_unlock(&g_cast_lock);
-    return conn;
+    return line;
 }
 
 int32_t cast_tls_send(int32_t handle, const uint8_t *buf, uint64_t len, int32_t timeout_ms) {
     if (!buf || len == 0) return 0;
-    nw_connection_t conn = cast_get_conn(handle);
-    if (!conn) return -1;
+    CastLine *line = cast_line_get(handle);
+    if (!line) return -1;
     if (timeout_ms <= 0) timeout_ms = 5000;
 
     dispatch_data_t data = dispatch_data_create(buf, (size_t)len, cast_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block int32_t ok = -1;
 
-    nw_connection_send(conn, data, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t error) {
+    // The block has a reference of its own: it may run after the time limit.
+    dispatch_retain(sem);
+    nw_connection_send(line->conn, data, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t error) {
         ok = (error == NULL) ? 0 : -1;
         dispatch_semaphore_signal(sem);
+        dispatch_release(sem);
     });
     dispatch_release(data);
 
     dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
     long timed_out = dispatch_semaphore_wait(sem, dl);
+    int32_t sent = (timed_out == 0 && ok == 0) ? 0 : -1;
     dispatch_release(sem);
-    nw_release(conn);
-
-    return (timed_out == 0 && ok == 0) ? 0 : -1;
+    cast_line_release(line);
+    return sent;
 }
 
-int32_t cast_tls_recv_exact(int32_t handle, uint8_t *buf, uint64_t len, int32_t timeout_ms) {
-    if (!buf || len == 0 || len > 16777216ULL) return -1;
-    nw_connection_t conn = cast_get_conn(handle);
-    if (!conn) return -1;
-    if (timeout_ms <= 0) timeout_ms = 5000;
-
-    uint64_t got = 0;
-    while (got < len) {
-        uint32_t rem = (uint32_t)(len - got);
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block size_t copied = 0;
-        __block int32_t failed = 0;
-
-        nw_connection_receive(conn, rem, rem, ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
-            (void)context;
-            if (error != NULL) {
-                failed = 1;
-            } else if (content != NULL) {
-                dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
-                    (void)region;
-                    (void)offset;
-                    size_t take = size;
-                    if (copied + take > rem) take = rem - copied;
-                    if (take > 0) {
-                        memcpy(buf + got + copied, buffer, take);
-                        copied += take;
-                    }
-                    return copied < rem;
-                });
-            } else if (is_complete) {
-                failed = 1;
-            }
-            dispatch_semaphore_signal(sem);
-        });
-
-        dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
-        long timed_out = dispatch_semaphore_wait(sem, dl);
-        dispatch_release(sem);
-
-        if (timed_out != 0 || failed || copied == 0) {
-            nw_release(conn);
-            return -1;
-        }
-        got += copied;
+// Append to what has arrived. Call with `line->mu` held.
+static bool cast_line_keep(CastLine *line, const void *bytes, size_t size) {
+    if (line->cap - line->len < size) {
+        size_t cap = line->cap ? line->cap : 4096;
+        while (cap - line->len < size) cap *= 2;
+        uint8_t *more = realloc(line->bytes, cap);
+        if (!more) return false;
+        line->bytes = more;
+        line->cap = cap;
     }
+    memcpy(line->bytes + line->len, bytes, size);
+    line->len += size;
+    return true;
+}
 
-    nw_release(conn);
-    return (int32_t)got;
+// Wait until `want` bytes have arrived. Call with `line->mu` held. What came too late stays for the next caller.
+static bool cast_line_wait(CastLine *line, size_t want, uint64_t deadline_ns) {
+    while (line->len < want) {
+        if (line->ended) return false;
+        if (!line->receiving) {
+            line->receiving = true;
+            cast_line_retain(line);
+            nw_connection_receive(line->conn, 1, 65536, ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
+                (void)context;
+                pthread_mutex_lock(&line->mu);
+                __block bool kept = true;
+                if (content != NULL) {
+                    dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
+                        (void)region;
+                        (void)offset;
+                        kept = cast_line_keep(line, buffer, size);
+                        return kept;
+                    });
+                }
+                if (error != NULL || is_complete || !kept) line->ended = true;
+                line->receiving = false;
+                pthread_cond_broadcast(&line->arrived);
+                pthread_mutex_unlock(&line->mu);
+                cast_line_release(line);
+            });
+        }
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= deadline_ns) return false;
+        struct timespec left = {
+            .tv_sec = (time_t)((deadline_ns - now) / 1000000000ULL),
+            .tv_nsec = (long)((deadline_ns - now) % 1000000000ULL),
+        };
+        pthread_cond_timedwait_relative_np(&line->arrived, &line->mu, &left);
+    }
+    return true;
+}
+
+// Take the next message: a big-endian u32 length, then that many bytes, which are all that goes into `buf`.
+// Returns its length, or 0 when it is not all there in time (it stays, however much of it came), or -1 when the
+// connection has ended or the message cannot be one.
+int32_t cast_tls_recv_message(int32_t handle, uint8_t *buf, uint64_t cap, int32_t timeout_ms) {
+    if (!buf || cap == 0 || cap > 16777216ULL) return -1;
+    CastLine *line = cast_line_get(handle);
+    if (!line) return -1;
+    if (timeout_ms <= 0) timeout_ms = 5000;
+    uint64_t deadline_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)timeout_ms * 1000000ULL;
+
+    pthread_mutex_lock(&line->mu);
+    int32_t result = -1;
+    if (cast_line_wait(line, 4, deadline_ns)) {
+        size_t size = ((size_t)line->bytes[0] << 24) | ((size_t)line->bytes[1] << 16) | ((size_t)line->bytes[2] << 8) | (size_t)line->bytes[3];
+        if (size == 0 || size > cap) {
+            // Nobody can tell where the message after this one begins.
+            line->ended = true;
+            line->len = 0;
+        } else if (cast_line_wait(line, 4 + size, deadline_ns)) {
+            memcpy(buf, line->bytes + 4, size);
+            line->len -= 4 + size;
+            memmove(line->bytes, line->bytes + 4 + size, line->len);
+            result = (int32_t)size;
+        }
+    }
+    if (result < 0 && !line->ended) result = 0;
+    pthread_mutex_unlock(&line->mu);
+    cast_line_release(line);
+    return result;
 }
 
 void cast_tls_close(int32_t handle) {
     if (handle <= 0 || handle > MAX_CAST_CONNS) return;
     os_unfair_lock_lock(&g_cast_lock);
-    nw_connection_t conn = g_cast_conns[handle - 1];
-    g_cast_conns[handle - 1] = NULL;
+    CastLine *line = g_cast_lines[handle - 1];
+    g_cast_lines[handle - 1] = NULL;
     os_unfair_lock_unlock(&g_cast_lock);
-    if (conn) {
-        nw_connection_cancel(conn);
-        nw_release(conn);
+    if (line) {
+        // A receive that is under way ends with an error, and lets go of the line.
+        nw_connection_cancel(line->conn);
+        cast_line_release(line);
     }
 }
 

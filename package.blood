@@ -9,7 +9,7 @@ Package {
             "setsid",
             "cast_tls_connect",
             "cast_tls_send",
-            "cast_tls_recv_exact",
+            "cast_tls_recv_message",
             "cast_tls_close",
             "cast_local_ipv4_for",
             "cast_disk_free_bytes",

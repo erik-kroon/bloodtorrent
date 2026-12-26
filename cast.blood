@@ -289,23 +289,22 @@ pub fn cast_send(handle: i32, dst: str, ns: str, json_payload: str) -> bool need
     torr.sys.OsExt.cast_tls_send(handle, frame, 5000i32) == 0i32
 }
 
+/// No message of CastV2 is larger.
+const LARGEST_MESSAGE: u64 = 65536u64
+
 /// Read the next non-heartbeat `CastMessage` over TLS (transparently replying PONG to PING).
+/// A message that is not all there in time is not lost: the next call gets it.
 pub fn cast_recv(handle: i32, timeout_ms: i32) -> Option<CastMessage> needs { torr.sys.OsExt } {
     let deadline = std.perf.now_ns() + timeout_ms.to_u64() * 1_000_000u64
-    let hdr = std.bytes.Bytes.zeroed(4u64)
+    let buf = std.bytes.Bytes.zeroed(LARGEST_MESSAGE)
     loop {
         let now = std.perf.now_ns()
         if now >= deadline { return .None }
         let rem_ms = ((deadline - now) / 1_000_000u64).to_i32()
         if rem_ms <= 0i32 { return .None }
-        let r1 = torr.sys.OsExt.cast_tls_recv_exact(handle, mut hdr.slice_mut(0u64, 4u64), rem_ms)
-        if r1 != 4i32 { return .None }
-        let mlen = torr.sys.read_u32_be(hdr, 0u64).to_u64()
-        if mlen == 0u64 || mlen > 4u64 * 1024u64 * 1024u64 { return .None }
-        let body = std.bytes.Bytes.zeroed(mlen)
-        let r2 = torr.sys.OsExt.cast_tls_recv_exact(handle, mut body.slice_mut(0u64, mlen), rem_ms)
-        if r2 != mlen.to_i32() { return .None }
-        let .Some(msg) = decode_cast_message(body) else { continue }
+        let n = torr.sys.OsExt.cast_tls_recv_message(handle, mut buf.slice_mut(0u64, LARGEST_MESSAGE), rem_ms)
+        if n <= 0i32 { return .None }
+        let .Some(msg) = decode_cast_message(buf.view_range(0u64, n.to_u64())) else { continue }
         if msg.ns == NS_HB && msg.payload.contains("PING") {
             let _ = cast_send(handle, "receiver-0", NS_HB, "{\"type\":\"PONG\"}")
             continue
@@ -403,6 +402,78 @@ priv fn parse_media_status(payload: str) -> Option<MediaStatusInfo> {
     })
 }
 
+/// Start the Default Media Receiver in place of whatever runs now (`before`).
+///
+/// A LAUNCH takes the place of another app by itself, so that is tried first. A TV that refuses it is asked to STOP
+/// that app, and asked again once it says that the app is gone, however long that takes it.
+priv fn launch_receiver(h: i32, before: Option<ReceiverInfo>) -> Result<ReceiverInfo, str> needs { torr.sys.OsExt, std.sys.Clock } {
+    let first_refusal = match launch_once(h, 2u64) {
+        .Ok(ri) => return .Ok(move ri),
+        .Err(.Refused(reason)) => reason,
+        .Err(.Lost) => return .Err("could not launch Default Media Receiver"),
+        .Err(.Silent) => return .Err("Chromecast receiver failed to start Default Media Receiver"),
+    }
+    if before is .Some(other) && !other.session_id.is_empty() && other.app_id != DEFAULT_APP_ID {
+        let stop = std.bytes.Bytes.with_capacity(96u64)
+        stop.push_str("{\"type\":\"STOP\",\"requestId\":99,\"sessionId\":")
+        torr.sys.push_json_str(mut stop, other.session_id)
+        stop.push_byte('}')
+        let _ = cast_send(h, "receiver-0", NS_RECV, std.bytes.Bytes.into_str_lossy(move stop))
+        wait_until_closed(h, other.session_id)
+    } else {
+        std.time.sleep(std.time.millis(1000i64))
+    }
+    match launch_once(h, 5u64) {
+        .Ok(ri) => .Ok(move ri),
+        .Err(.Refused(reason)) => .Err("TV rejected Default Media Receiver ($reason)"),
+        .Err(_) => .Err("TV rejected Default Media Receiver ($first_refusal)"),
+    }
+}
+
+/// Why a LAUNCH did not bring up the receiver.
+priv enum LaunchFailure {
+    Refused(str)
+    Silent
+    Lost
+}
+
+priv const LAUNCH_WAIT_NS: u64 = 14_000_000_000u64
+priv const CLOSE_WAIT_NS: u64 = 8_000_000_000u64
+
+priv fn launch_once(h: i32, request_id: u64) -> Result<ReceiverInfo, LaunchFailure> needs { torr.sys.OsExt } {
+    if !cast_send(h, "receiver-0", NS_RECV, "{\"type\":\"LAUNCH\",\"appId\":\"$DEFAULT_APP_ID\",\"requestId\":$request_id}") {
+        return .Err(.Lost)
+    }
+    let deadline = std.perf.now_ns() + LAUNCH_WAIT_NS
+    while std.perf.now_ns() < deadline {
+        let .Some(msg) = cast_recv(h, ms_until(deadline)) else { break }
+        let raw: [u8] = msg.payload
+        if (json_field_str(raw, "type") ?? "") == "LAUNCH_ERROR" {
+            return .Err(.Refused(json_field_str(raw, "reason") ?? "LAUNCH_ERROR"))
+        }
+        if parse_receiver_status(msg.payload) is .Some(ri) {
+            if ri.app_id == DEFAULT_APP_ID && !ri.transport_id.is_empty() { return .Ok(move ri) }
+        }
+    }
+    .Err(.Silent)
+}
+
+/// Wait until the TV says that the app of `session_id` does not run any more.
+priv fn wait_until_closed(h: i32, session_id: str) needs { torr.sys.OsExt } {
+    let deadline = std.perf.now_ns() + CLOSE_WAIT_NS
+    while std.perf.now_ns() < deadline {
+        let .Some(msg) = cast_recv(h, ms_until(deadline)) else { return }
+        if parse_receiver_status(msg.payload) is .Some(ri) {
+            if ri.session_id != session_id { return }
+        }
+    }
+}
+
+priv fn ms_until(deadline_ns: u64) -> i32 {
+    let now = std.perf.now_ns()
+    if now >= deadline_ns { 0i32 } else { ((deadline_ns - now) / 1_000_000u64).to_i32() }
+}
+
 /// Launch Default Media Receiver (`CC1AD845`) and load media (HLS or direct MP4) + WebVTT subtitles over native TLS.
 pub fn cast_load_media(
     ip: str,
@@ -415,7 +486,7 @@ pub fn cast_load_media(
     sub_base_url: str,
     subs: [SubTrack],
     active_sub: Option<u32>,
-) -> Result<(ReceiverInfo, MediaStatusInfo), str> needs { torr.sys.OsExt } {
+) -> Result<(ReceiverInfo, MediaStatusInfo), str> needs { torr.sys.OsExt, std.sys.Clock } {
     let h = torr.sys.cast_tls_open(ip, port, 5000i32)
     if h <= 0i32 { return .Err("could not connect to Chromecast at $ip:$port") }
     defer torr.sys.OsExt.cast_tls_close(h)
@@ -439,41 +510,8 @@ pub fn cast_load_media(
         .Some(ri) => ri.app_id != DEFAULT_APP_ID || ri.transport_id.is_empty(),
         .None => true,
     }
-    // If a different app (e.g. Spotify / YouTube) is currently active, cleanly STOP it before launching CC1AD845.
     if need_launch {
-        if recv_info_opt is .Some(prev_ri) {
-            if !prev_ri.session_id.is_empty() && prev_ri.app_id != DEFAULT_APP_ID {
-                let sp = std.bytes.Bytes.with_capacity(96u64)
-                sp.push_str("{\"type\":\"STOP\",\"requestId\":99,\"sessionId\":")
-                torr.sys.push_json_str(mut sp, prev_ri.session_id)
-                sp.push_byte('}')
-                let _ = cast_send(h, "receiver-0", NS_RECV, std.bytes.Bytes.into_str_lossy(move sp))
-                let _ = cast_recv(h, 1500i32)
-            }
-        }
-        if !cast_send(h, "receiver-0", NS_RECV, "{\"type\":\"LAUNCH\",\"appId\":\"CC1AD845\",\"requestId\":2}") {
-            return .Err("could not launch Default Media Receiver")
-        }
-        let deadline = std.perf.now_ns() + 14_000_000_000u64
-        while std.perf.now_ns() < deadline {
-            let now = std.perf.now_ns()
-            if now >= deadline { break }
-            let rem_ms = ((deadline - now) / 1_000_000u64).to_i32()
-            if rem_ms <= 0i32 { break }
-            let .Some(msg) = cast_recv(h, rem_ms) else { break }
-            let raw_m: [u8] = msg.payload
-            let mt = json_field_str(raw_m, "type") ?? ""
-            if mt == "LAUNCH_ERROR" {
-                let reason = json_field_str(raw_m, "reason") ?? "LAUNCH_ERROR"
-                return .Err("TV rejected Default Media Receiver ($reason)")
-            }
-            if parse_receiver_status(msg.payload) is .Some(ri) {
-                if ri.app_id == DEFAULT_APP_ID && !ri.transport_id.is_empty() {
-                    recv_info_opt = .Some(move ri)
-                    break
-                }
-            }
-        }
+        recv_info_opt = .Some(launch_receiver(h, recv_info_opt)?)
     }
     let .Some(ri) = recv_info_opt else { return .Err("Chromecast did not return receiver status") }
     if ri.app_id != DEFAULT_APP_ID || ri.transport_id.is_empty() {
