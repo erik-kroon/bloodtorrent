@@ -1869,6 +1869,11 @@ pub fn exec_cast_play(
             .Ok(sess.to_json())
         },
         .Err(reason) => {
+            // A TV that stayed idle and never asked this Mac for anything of the film is kept from it, by its network or by a firewall:
+            // that is worth saying apart from a film it could not play.
+            let came = std.sync.Shared.with_mutex(cast_state, { mut st => st.token != token || st.fetched })
+            let quiet = reason.contains("idle") || reason.contains("timed out waiting")
+            let reason = if quiet && !came { "the TV never asked this Mac for the film" } else { reason }
             torr.cast.cleanup_session_media(sess)
             sess.active = false
             sess.state = "IDLE"
@@ -1942,7 +1947,7 @@ pub fn exec_cast_control(
     let ddir = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.download_dir.clone() })
     // A film sent from its middle has a list that begins there. A jump into it is a time of the list; one to before it needs a new
     // list, which begins at the place jumped to.
-    if action == "seek" && sess.offset > 0.0 && (val_f ?? 0.0) + 0.5 < sess.offset {
+    if action == "seek" && sess.active && sess.offset > 0.0 && (val_f ?? 0.0) + 0.5 < sess.offset {
         return exec_cast_play(std.bytes.of_str(again_from(sess, ip, port, val_f ?? 0.0)), ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
     }
     let told: Option<f64> = if action == "seek" { .Some(std.f64.max((val_f ?? 0.0) - sess.offset, 0.0)) } else { val_f }

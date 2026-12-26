@@ -76,6 +76,8 @@ pub struct CastSession {
     pub proxy_path: str         // fallback proxy path if ffmpeg unavailable
     pub cast_port: u16
     pub last_error: Option<str>
+    // Whether the TV has asked this Mac for anything of the film: one behind a firewall never does.
+    pub fetched: bool = false
 }
 
 pub fn CastSession.empty(cast_port: u16) -> CastSession {
@@ -1629,6 +1631,7 @@ priv fn serve_cast_conn(
             let _ = torr.http.send_response(cfd, 404u16, "Not Found", "text/plain", CORS_HEADERS, b"session not active")
             break
         }
+        std.sync.Shared.with_mutex(cast_state, { mut s => if s.token == req_tok { s.fetched = true } })
 
         // Subtitle track `/cast/<token>/sub-<id>.vtt`
         if asset.starts_with("sub-") && asset.ends_with(".vtt") {
