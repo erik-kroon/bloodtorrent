@@ -1828,6 +1828,20 @@ priv fn send_to_tv(
 
     let sound = (json_u64_field(body, "sound") ?? 0u64).to_u32()
     std.sync.Shared.with_mutex(cast_state, { mut s => if s.token == token { s.sound = sound } })
+    let asked = captions_in(body)
+    let picks = asked is .Some(_)
+    let captions: Option<torr.cast.Captions> = match move asked { .Some(c) => c, .None => .None }
+    let paused = json_bool_field(body, "paused")
+    // Those from the beginning on, so that a jump meanwhile keeps them.
+    std.sync.Shared.with_mutex(cast_state, { mut s =>
+        if s.token == token {
+            s.picks_captions = picks
+            s.captions = captions.clone()
+        }
+    })
+    // A text is the first and only one that the TV is given.
+    let sub_req: Option<u32> = if !picks { sub_req } else if captions is .Some(c) && c.inside is .None { .Some(1u32) } else { .None }
+    let inside = captions is .Some(c) && c.inside is .Some(_)
 
     let start_secs = match explicit_start {
         .Some(v) => v,
@@ -1845,6 +1859,8 @@ priv fn send_to_tv(
         ctx.ffmpeg_path,
         ctx.ffprobe_path,
         sound,
+        picks,
+        captions.clone(),
     ) {
         .Ok(p) => p,
         .Err(e) => {
@@ -1896,6 +1912,8 @@ priv fn send_to_tv(
         cast_port,
         last_error: .None,
         sound,
+        picks_captions: picks,
+        captions: captions.clone(),
     }
     // Publish session BEFORE calling LOAD (abort cleanly if superseded by a newer Cast request!).
     let published = std.sync.Shared.with_mutex(cast_state, { mut st =>
@@ -1913,7 +1931,7 @@ priv fn send_to_tv(
 
     // The TV counts in the list, which begins at `offset` in the film when it was sent from the middle.
     let list_start = if start_secs > prep.offset_secs { start_secs - prep.offset_secs } else { 0.0 }
-    match torr.cast.cast_load_media(dev.ip, dev.port, media_url, content_type, hls_format, title, list_start, sub_base_url, prep.subtitles, sub_req) {
+    match torr.cast.cast_load_media(dev.ip, dev.port, media_url, content_type, hls_format, title, list_start, sub_base_url, prep.subtitles, sub_req, paused, inside) {
         .Ok((ri, ms)) => {
             sess.take_status(ms)
             sess.volume = ri.volume
@@ -2012,6 +2030,26 @@ pub fn exec_cast_control(
             let from = if sess.duration > 10.0 { std.f64.min(to, sess.duration - 5.0) } else { to }
             return exec_cast_play(std.bytes.of_str(again_from(sess, ip, port, from)), ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
         }
+    }
+    if action == "captions" {
+        let .Some(wanted) = captions_in(body) else { return .Err("missing captions") }
+        if !sess.active || sess.source_key.is_empty() { return .Err("no film to show captions with") }
+        if wanted is .None && sess.state != "LOADING" {
+            // Off is something that every TV does at once.
+            let _ = torr.cast.cast_remote_control(ip, port, "subtitle", .None, .Some(0u32))
+            sess.captions = .None
+            sess.picks_captions = true
+            sess.active_subtitle = .None
+            std.sync.Shared.with_mutex(cast_state, { mut st =>
+                if st.token == sess.token { st = sess.clone() }
+            })
+            return .Ok(sess.to_json())
+        }
+        // A TV knows only the tracks that it was given with the film, so that is sent again, from where it is now.
+        if sess.state != "LOADING" && torr.cast.cast_remote_control(ip, port, "status", .None, .None) is .Some((_, .Some(ms))) { sess.take_status(ms) }
+        sess.captions = wanted
+        sess.picks_captions = true
+        return exec_cast_play(std.bytes.of_str(again_from(sess, ip, port, sess.current_time)), ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
     }
     let told: Option<f64> = if action == "seek" { .Some(std.f64.max((val_f ?? 0.0) - sess.offset, 0.0)) } else { val_f }
     match torr.cast.cast_remote_control(ip, port, action, told, val_u) {
@@ -2617,6 +2655,35 @@ priv fn load_ui_html(home_dir: str) -> str needs { std.sys.Fs, std.sys.Process }
     "<!doctype html><html><head><title>BloodTorrent</title></head><body><h1>BloodTorrent daemon running</h1></body></html>"
 }
 
+/// The `captions` of a request: nothing when it does not speak of any, and else the ones that are to be on, or none.
+pub fn captions_in(body: [u8]) -> Option<Option<torr.cast.Captions>> {
+    let c = try { std.json.Cursor.new(body).field("captions")? } catch { _ => return .None }
+    if json_is_null(body, "captions") { return .Some(.None) }
+    let inside: Option<u32> = try { Option<u32>.Some(c.field("inside")?.as_u64()?.to_u32()) } catch { _ => .None }
+    let text = try { c.field("text")?.as_str()? } catch { _ => "" }
+    if inside is .None && text.is_empty() { return .Some(.None) }
+    .Some(.Some(torr.cast.Captions {
+        name: try { c.field("name")?.as_str()? } catch { _ => "" },
+        language: try { c.field("language")?.as_str()? } catch { _ => "und" },
+        text: move text,
+        inside,
+        shift: try { c.field("shift")?.as_f64()? } catch { _ => 0.0 },
+    }))
+}
+
+priv fn push_captions(mut out: std.bytes.Bytes, captions: Option<torr.cast.Captions>) {
+    let .Some(c) = captions else { out.push_str("null"); return }
+    out.push_str("{\"name\":")
+    torr.sys.push_json_str(mut out, c.name)
+    out.push_str(",\"language\":")
+    torr.sys.push_json_str(mut out, c.language)
+    if c.inside is .Some(k) { out.push_str(",\"inside\":$k,\"shift\":${c.shift}") } else {
+        out.push_str(",\"text\":")
+        torr.sys.push_json_str(mut out, c.text)
+    }
+    out.push_str("}")
+}
+
 /// What `exec_cast_play` is asked to send the film of `sess` again with, from `secs` into it, to the TV at `ip` and `port`: for a
 /// jump to where its list does not go.
 priv fn again_from(sess: torr.cast.CastSession, ip: str, port: u16, secs: f64) -> str {
@@ -2636,7 +2703,11 @@ priv fn again_from(sess: torr.cast.CastSession, ip: str, port: u16, secs: f64) -
     torr.sys.push_json_str(mut out, ip)
     out.push_str(",\"device_port\":$port,\"start_secs\":${torr.cast.format_f64_3(secs)}")
     if sess.sound > 0u32 { out.push_str(",\"sound\":${sess.sound}") }
-    if sess.active_subtitle is .Some(t) { out.push_str(",\"subtitle_track\":$t") }
+    if sess.state == "PAUSED" { out.push_str(",\"paused\":true") }
+    if sess.picks_captions {
+        out.push_str(",\"captions\":")
+        push_captions(mut out, sess.captions)
+    } else if sess.active_subtitle is .Some(t) { out.push_str(",\"subtitle_track\":$t") }
     out.push_str("}")
     out.to_str() ?? "{}"
 }

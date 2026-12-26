@@ -31,3 +31,15 @@ test "a jump needs a new list when it goes to before the one that is there, or f
         assert sess.list_has(5000.0) && !sess.list_has(590.0)
     }
 }
+
+test "a part of the subtitles inside a film says how its clock fits that of the picture, and is moved as was asked" {
+    let part = "WEBVTT\n\n00:03.933 --> 00:05.583\nI have failed.\n"
+    assert captions_part(part, true, 0.0) == "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:126000,LOCAL:00:00:00.000\n\n00:03.933 --> 00:05.583\nI have failed.\n"
+    assert captions_part(part, false, 1.5).contains("MPEGTS:0,") && captions_part(part, false, 1.5).contains("00:00:05.433 --> 00:00:07.083")
+    assert captions_part("nonsense", true, 0.0) == "nonsense"
+}
+
+test "the number of the text track is read from what the TV says, and nothing from anything else" {
+    assert text_track_in("{\"type\":\"MEDIA_STATUS\",\"status\":[{\"mediaSessionId\":1,\"media\":{\"tracks\":[{\"trackId\":1,\"type\":\"AUDIO\"},{\"trackId\":4,\"type\":\"TEXT\"}]}}]}") == .Some(4)
+    for said in ["", "{}", "{\"status\":[]}", "{\"status\":[{\"media\":{\"tracks\":[{\"trackId\":1,\"type\":\"AUDIO\"}]}}]}"] { assert text_track_in(said) is .None }
+}
