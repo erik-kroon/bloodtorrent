@@ -1,12 +1,15 @@
 /// The sandbox around ffmpeg and ffprobe. They read what a torrent hands them, which nobody can trust, so they run in macOS's own
-/// sandbox: they may reach only this Mac, where the engine hands them a film that is still coming in, and write only in the folder
-/// of one cast.
+/// sandbox: they may reach only this Mac, where the engine hands them a film that is still coming in, write only in the folder of
+/// one cast, and start nothing.
 namespace torr.cast
 
 priv const SANDBOX: str = "/usr/bin/sandbox-exec"
 
 /// All that macOS allows, but the network beyond this Mac and writing files. The last rule that fits wins.
-priv const FENCE: str = "(version 1)(allow default)(deny network*)(allow network-outbound (remote ip \"localhost:*\"))(deny file-write*)(allow file-write-data (literal \"/dev/null\"))"
+priv const FENCE: str = "(version 1)(allow default)(deny network*)(allow network-outbound (remote ip \"localhost:*\"))(deny file-write*)(allow file-write-data (literal \"/dev/null\"))$ALONE"
+
+/// And starting another program, or asking macOS or another app to do so, which would run outside the sandbox.
+priv const ALONE: str = "(deny process-fork)(deny appleevent-send)(deny lsopen)(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.open\"))"
 
 /// And writing in the one folder that `-D CAST=` names, which needs no quoting that way.
 priv const CAST_FOLDER: str = "(allow file-write* (subpath (param \"CAST\")))"

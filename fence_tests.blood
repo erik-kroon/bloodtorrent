@@ -1,4 +1,5 @@
-/// The sandbox around ffmpeg and ffprobe, tried with small programs of macOS's own: what they may write, and whom they may reach.
+/// The sandbox around ffmpeg and ffprobe, tried with small programs of macOS's own: what they may write, whom they may reach, and what
+/// they may start. That macOS opens no app for them either is not tried here, since that would open one.
 namespace torr.cast
 
 test "in the sandbox a program writes only in the folder of its cast, and nowhere when it has none" {
@@ -30,6 +31,20 @@ test "in the sandbox a program reaches this Mac, where the engine hands it a fil
         let out = std.sys.Process.run_status(std.sys.Command { args: move args, stderr: std.sys.Stream.Capture, ..std.sys.command(program) })?
         assert out.status != .Code { code: 0 } && std.text.from_utf8_lossy(out.stderr).contains("not permitted")
     }
+}
+
+test "in the sandbox a program starts no other" {
+    provide { std.sys.Host } {
+        assert said(fenced("/bin/sh", ["-c", "echo alone"], "")).contains("alone")
+        assert !said(fenced("/bin/sh", ["-c", "/bin/echo another; true"], "")).contains("another")
+    }
+}
+
+/// All that a program printed.
+priv fn said(run: (str, Vec<str>)) -> str needs { std.sys.Process } {
+    let (program, args) = run
+    let out: Option<std.sys.Output> = try std.sys.Process.run_status(std.sys.Command { args: move args, stderr: std.sys.Stream.Capture, ..std.sys.command(program) })
+    match out { .Some(o) => "${std.text.from_utf8_lossy(o.stdout)}${std.text.from_utf8_lossy(o.stderr)}", .None => "" }
 }
 
 /// Whether the program ran to its end and said that all went well.

@@ -764,9 +764,10 @@ priv fn serve_remux(
     args.push("mp4")
     args.push("pipe:1")
 
+    let (program, args) = torr.cast.fenced(ffmpeg, move args, "")
     let argv: Vec<std.bytes.Bytes> = []
     let b0 = std.bytes.Bytes.new()
-    b0.push_str(ffmpeg)
+    b0.push_str(program)
     argv.push(move b0)
     for ai in 0u64..args.len() {
         let ba = std.bytes.Bytes.new()
@@ -1610,6 +1611,34 @@ pub fn exec_cast_play(
     local_http_port: std.sync.Shared<std.sync.Atomic<u64>>,
     want_cast_srv: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, torr.sys.OsExt } {
+    // Reserved upfront, so that concurrent calls never clobber a newer session.
+    let token = torr.cast.make_session_token()
+    let sent = send_to_tv(body, token, ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
+    if sent is .Err(reason) {
+        // Nothing of it is getting ready any more, wherever it failed.
+        let ours = std.sync.Shared.with_mutex(cast_state, { mut s =>
+            if s.token != token || s.state != "LOADING" { return false }
+            s.active = false
+            s.state = "IDLE"
+            s.last_error = .Some(reason.clone())
+            true
+        })
+        if ours { want_cast_srv.with { a => a.store(false, std.sync.Ordering.Release) } }
+    }
+    sent
+}
+
+/// Prepare what `body` names and load it on its TV, as the session `token`. Whatever was sent before ends with it.
+priv fn send_to_tv(
+    body: [u8],
+    token: str,
+    ctx: ServerContext,
+    handle: torr.engine.EngineHandle,
+    cast_state: std.sync.Shared<std.sync.Mutex<torr.cast.CastSession>>,
+    want_local_http: std.sync.Shared<std.sync.Atomic<bool>>,
+    local_http_port: std.sync.Shared<std.sync.Atomic<u64>>,
+    want_cast_srv: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, torr.sys.OsExt } {
     let dev_query = json_str_field(body, "device")
     let explicit_ip = json_str_field(body, "device_ip")
     let explicit_port = (json_u64_field(body, "device_port") ?? 8009u64).to_u16()
@@ -1630,21 +1659,33 @@ pub fn exec_cast_play(
         }
     }
 
-    // Reserve a unique session token upfront so concurrent calls never clobber a newer session!
-    let token = torr.cast.make_session_token()
     let prev_sess = std.sync.Shared.with_mutex(cast_state, { mut s =>
         let old = s.clone()
         s.token = token.clone()
         s.ffmpeg_pid = 0i32
         s.hls_cleanup_dir = ""
-        // Nobody who asks from now on may take the end of the old one for the state of the new one.
-        s.active = false
-        s.state = "IDLE"
+        // Whoever asks from now on hears that something is getting ready, and nothing of what was there before: neither that it
+        // is over, nor how far it was.
+        s.active = true
+        s.state = "LOADING"
         s.current_time = 0.0
         s.duration = 0.0
+        s.offset = 0.0
+        s.fetched = false
+        s.last_error = .None
+        s.device_name = dev.name.clone()
+        s.device_ip = dev.ip.clone()
+        s.device_port = dev.port
+        s.media_file_path = ""
+        s.hls_dir = ""
         old
     })
     torr.cast.cleanup_session_media(prev_sess)
+
+    // A TV that is off is found out now, and not after ffmpeg has made the first segments for it.
+    let there = torr.sys.cast_tls_open(dev.ip, dev.port, 4000i32)
+    if there <= 0i32 { return .Err("could not connect to Chromecast at ${dev.ip}:${dev.port}") }
+    torr.sys.OsExt.cast_tls_close(there)
 
     // Spin up the ephemeral LAN Cast media server on demand (0 LAN ports open at idle!)
     want_cast_srv.with { a => a.store(true, std.sync.Ordering.Release) }
