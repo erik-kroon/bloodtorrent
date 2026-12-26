@@ -1,0 +1,40 @@
+/// The sandbox around ffmpeg and ffprobe, tried with small programs of macOS's own: what they may write, and whom they may reach.
+namespace torr.cast
+
+test "in the sandbox a program writes only in the folder of its cast, and nowhere when it has none" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "torr")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cast = std.path.join(dir.path(), "cast")
+        std.sys.Fs.make_dir_all(cast)?
+        let folder = real_folder(cast)
+        assert folder.starts_with("/private/tmp/")
+        let inside = std.path.join(cast, "seg_00000.ts")
+        assert runs(fenced("/usr/bin/touch", [inside.clone()], folder)) && (std.sys.Fs.exists(inside) ?? false)
+        let beside = std.path.join(dir.path(), "beside")
+        assert !runs(fenced("/usr/bin/touch", [beside.clone()], folder)) && !(std.sys.Fs.exists(beside) ?? true)
+        let nowhere = std.path.join(cast, "nowhere")
+        assert !runs(fenced("/usr/bin/touch", [nowhere.clone()], "")) && !(std.sys.Fs.exists(nowhere) ?? true)
+        assert runs(("/usr/bin/touch", [beside.clone()])) && (std.sys.Fs.exists(beside) ?? false)
+    }
+}
+
+test "in the sandbox a program reaches this Mac, where the engine hands it a film, and no one beyond it" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert runs(fenced("/usr/bin/nc", ["-z", "127.0.0.1", "$port"], ""))
+        // An address for examples, which nobody has: what is sent from inside never leaves, and macOS says so at once.
+        let (program, args) = fenced("/usr/bin/nc", ["-v", "-z", "-G", "3", "192.0.2.1", "80"], "")
+        let out = std.sys.Process.run_status(std.sys.Command { args: move args, stderr: std.sys.Stream.Capture, ..std.sys.command(program) })?
+        assert out.status != .Code { code: 0 } && std.text.from_utf8_lossy(out.stderr).contains("not permitted")
+    }
+}
+
+/// Whether the program ran to its end and said that all went well.
+priv fn runs(run: (str, Vec<str>)) -> bool needs { std.sys.Process } {
+    let (program, args) = run
+    let out: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { args: move args, ..std.sys.command(program) })
+    out is .Some(o) && o.status == .Code { code: 0 }
+}

@@ -1,0 +1,35 @@
+/// The sandbox around ffmpeg and ffprobe. They read what a torrent hands them, which nobody can trust, so they run in macOS's own
+/// sandbox: they may reach only this Mac, where the engine hands them a film that is still coming in, and write only in the folder
+/// of one cast.
+namespace torr.cast
+
+priv const SANDBOX: str = "/usr/bin/sandbox-exec"
+
+/// All that macOS allows, but the network beyond this Mac and writing files. The last rule that fits wins.
+priv const FENCE: str = "(version 1)(allow default)(deny network*)(allow network-outbound (remote ip \"localhost:*\"))(deny file-write*)(allow file-write-data (literal \"/dev/null\"))"
+
+/// And writing in the one folder that `-D CAST=` names, which needs no quoting that way.
+priv const CAST_FOLDER: str = "(allow file-write* (subpath (param \"CAST\")))"
+
+/// What runs `program` with `args` in the sandbox, where it writes nowhere when `writes_in` is empty and else only in that folder,
+/// named by its real path (see `real_folder`). The program to start, and its arguments.
+pub fn fenced(program: str, move args: Vec<str>, writes_in: str) -> (str, Vec<str>) {
+    let all: Vec<str> = []
+    if writes_in.is_empty() {
+        all.push("-p")
+        all.push(FENCE.clone())
+    } else {
+        all.push("-D")
+        all.push("CAST=$writes_in")
+        all.push("-p")
+        all.push("$FENCE$CAST_FOLDER")
+    }
+    all.push(program.clone())
+    for a in move args { all.push(a) }
+    (SANDBOX, all)
+}
+
+/// A folder by its real path, which is what the sandbox compares: `/tmp` is `/private/tmp`, for one.
+pub fn real_folder(dir: str) -> str needs { std.sys.Fs } {
+    try { std.path.resolve(dir)? } catch { _ => dir.clone() }
+}

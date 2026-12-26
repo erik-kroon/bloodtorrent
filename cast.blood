@@ -862,13 +862,14 @@ pub fn probe_media_file(ffprobe_path: str, path: str) -> MediaProbe needs { std.
         sub_names: [],
         sub_langs: [],
     }
+    let (program, args) = fenced(ffprobe_path, [
+        "-v", "error", "-of", "json",
+        "-show_entries", "format=duration:stream=index,codec_type,codec_name,channels:stream_tags=language,title",
+        "-i", path.clone(),
+    ], "")
     let cmd = std.sys.Command {
-        program: ffprobe_path.clone(),
-        args: [
-            "-v", "error", "-of", "json",
-            "-show_entries", "format=duration:stream=index,codec_type,codec_name,channels:stream_tags=language,title",
-            "-i", path.clone(),
-        ],
+        program,
+        args: move args,
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Null,
@@ -951,9 +952,10 @@ priv struct FfmpegCaps {
 }
 
 priv fn probe_ffmpeg_caps(ffmpeg_path: str) -> FfmpegCaps needs { std.sys.Process } {
+    let (program, args) = fenced(ffmpeg_path, ["-hide_banner", "-encoders"], "")
     let cmd = std.sys.Command {
-        program: ffmpeg_path.clone(),
-        args: ["-hide_banner", "-encoders"],
+        program,
+        args: move args,
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Null,
@@ -1016,6 +1018,8 @@ pub fn prepare_cast_media(
     let hls_dir = std.path.join(hls_root, token)
     let _ = try { std.sys.Fs.make_dir_all(hls_dir)?; true } catch { _ => false }
     cleanup_stale_hls_dirs(download_dir, hls_dir)
+    // The one folder that ffmpeg may write in: see `fenced`.
+    let fence_dir = real_folder(hls_dir)
 
     let probe = match ffprobe_opt {
         .Some(fp) => {
@@ -1068,9 +1072,10 @@ pub fn prepare_cast_media(
                 sargs.push(vtt_out.clone())
                 out_paths.push(move vtt_out)
             }
+            let (program, args) = fenced(ff, move sargs, fence_dir)
             let scmd = std.sys.Command {
-                program: ff.clone(),
-                args: move sargs,
+                program,
+                args: move args,
                 cwd: "",
                 stdout: std.sys.Stream.Null,
                 stderr: std.sys.Stream.Null,
@@ -1110,9 +1115,10 @@ pub fn prepare_cast_media(
                 next_sub_id += 1u32
             } else if nl.ends_with(".srt") && ffmpeg_opt is .Some(ff) {
                 let vtt_out = std.path.join(hls_dir, "sub-$next_sub_id.vtt")
+                let (program, args) = fenced(ff, ["-y", "-v", "error", "-nostdin", "-i", std.path.join(sidecar_dir, n), "-c:s", "webvtt", vtt_out.clone()], fence_dir)
                 let scmd = std.sys.Command {
-                    program: ff.clone(),
-                    args: ["-y", "-v", "error", "-nostdin", "-i", std.path.join(sidecar_dir, n), "-c:s", "webvtt", vtt_out.clone()],
+                    program,
+                    args: move args,
                     cwd: "",
                     stdout: std.sys.Stream.Null,
                     stderr: std.sys.Stream.Null,
@@ -1182,8 +1188,9 @@ pub fn prepare_cast_media(
         args.push("-hls_segment_filename"); args.push(std.path.join(hls_dir, "seg_%05d.ts"))
         args.push(m3u8_path.clone())
 
+        let (program, args) = fenced(ff, move args, fence_dir)
         let cmd = std.sys.Command {
-            program: ff.clone(),
+            program,
             args: move args,
             cwd: "",
             stdout: std.sys.Stream.Null,
@@ -1353,8 +1360,9 @@ pub fn prepare_cast_media(
     }
     args.push(m3u8_path.clone())
 
+    let (program, args) = fenced(ff, move args, fence_dir)
     let cmd = std.sys.Command {
-        program: ff.clone(),
+        program,
         args: move args,
         cwd: "",
         stdout: std.sys.Stream.Null,
@@ -1960,9 +1968,10 @@ priv fn cast_worker_loop(
 /// `secs` itself when ffprobe cannot say, or says something far from it.
 priv fn keyframe_at(ffprobe_opt: Option<str>, target: str, secs: f64) -> f64 needs { std.sys.Process } {
     let .Some(fp) = ffprobe_opt else { return secs }
+    let (program, args) = fenced(fp, ["-v", "error", "-select_streams", "v:0", "-read_intervals", "${format_f64_3(secs)}%+#1", "-show_entries", "packet=pts_time", "-of", "csv=p=0", "-i", target.clone()], "")
     let cmd = std.sys.Command {
-        program: fp.clone(),
-        args: ["-v", "error", "-select_streams", "v:0", "-read_intervals", "${format_f64_3(secs)}%+#1", "-show_entries", "packet=pts_time", "-of", "csv=p=0", "-i", target.clone()],
+        program,
+        args: move args,
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Null,
