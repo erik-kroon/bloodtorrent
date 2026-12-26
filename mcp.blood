@@ -321,7 +321,7 @@ pub fn handle_mcp_inproc(
             out.push_str(torr.sys.format_f64_2(v))
         }
         out.push_byte('}')
-        match torr.http.exec_cast_control(out, handle, cast_state, want_cast_srv) {
+        match torr.http.exec_cast_control(out, ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv) {
             .Ok(j) => return .Some(push_rpc_ok(id_raw, wrap_tool_text(j, false))),
             .Err(e) => return .Some(push_rpc_ok(id_raw, wrap_tool_text(e, true))),
         }

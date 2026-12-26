@@ -57,6 +57,8 @@ pub struct CastSession {
     pub source_key: str         // info_hash or canonical file path
     pub state: str              // "PLAYING" | "PAUSED" | "BUFFERING" | "IDLE" | "LOADING"
     pub current_time: f64
+    // Where the HLS list that the TV plays begins in the file, in seconds: its 0:00 is this time of the film. 0 for a file sent as it is.
+    pub offset: f64 = 0.0
     pub duration: f64
     pub volume: f64
     pub muted: bool
@@ -111,8 +113,9 @@ pub fn CastSession.empty(cast_port: u16) -> CastSession {
 pub fn CastSession.take_status(mut sess: CastSession, ms: MediaStatusInfo) {
     sess.state = ms.player_state.clone()
     if ms.player_state == "IDLE" { return }
-    sess.current_time = ms.current_time
-    if ms.duration > sess.duration { sess.duration = ms.duration }
+    // The TV counts in the list, which begins at `offset` in the film when it was sent from its middle.
+    sess.current_time = ms.current_time + sess.offset
+    if ms.duration + sess.offset > sess.duration { sess.duration = ms.duration + sess.offset }
     sess.active_subtitle = ms.active_subtitle
 }
 
@@ -927,6 +930,8 @@ pub fn probe_media_file(ffprobe_path: str, path: str) -> MediaProbe needs { std.
 
 pub struct PreparedCastMedia {
     pub media_file_path: str
+    // Where its HLS list begins in the file, in seconds: see `CastSession.offset`.
+    pub offset_secs: f64 = 0.0
     pub media_content_type: str
     pub hls_dir: str
     pub hls_fmp4: bool
@@ -1281,6 +1286,12 @@ pub fn prepare_cast_media(
     let caps = probe_ffmpeg_caps(ff)
     let use_fmp4 = probe.video_codec == "hevc"
     let m3u8_path = std.path.join(hls_dir, "stream.m3u8")
+    // A film sent from its middle gets a list that begins there, at the keyframe where ffmpeg begins when it seeks: the TV plays at once,
+    // and nothing before that place has to come first. Its 0:00 is that time of the film, and the subtitles are timed from there too.
+    // It reads where ffmpeg reads: for a film that is still coming in that is the engine, which waits for the pieces, and not the file,
+    // which is empty where nothing came yet.
+    let offset = if start_secs > 1.0 { keyframe_at(ffprobe_opt, input_target, start_secs) } else { 0.0 }
+    if offset > 0.0 { subs = shifted_subtitles(subs, hls_dir, offset) }
 
     let args: Vec<str> = ["-y", "-v", "error", "-nostdin"]
     if input_target.starts_with("http://") {
@@ -1288,6 +1299,9 @@ pub fn prepare_cast_media(
         args.push("-reconnect_streamed"); args.push("1")
         args.push("-reconnect_delay_max"); args.push("2")
     }
+    // Past the keyframe: ffmpeg seeks 3/23 s before what it is asked for when the picture has frames that come later than they are
+    // decoded, and would take the keyframe before. What it keeps of the 0.2 s it is shifted back to 0:00 by the muxer.
+    if offset > 0.0 { args.push("-ss"); args.push(format_f64_3(offset + 0.2)) }
     args.push("-i"); args.push(input_target.clone())
     args.push("-map"); args.push("0:v:0")
     args.push("-map"); args.push("0:a:0?")
@@ -1369,23 +1383,16 @@ pub fn prepare_cast_media(
         },
     }
 
-    // Wait for initial HLS segments (typically 0.2s - 1.5s; if resuming finished file mid-way, wait for buffer to cover start_secs)
+    // Wait for the first HLS segments, typically 0.2 s to 1.5 s. The list begins where the film is sent from, so that is all.
     let start_ns = std.perf.now_ns()
-    let wait_limit_ns: u64 = if is_finished && start_secs > 15.0 { 25_000_000_000u64 } else { 20_000_000_000u64 }
+    let wait_limit_ns: u64 = 20_000_000_000u64
     let ready = false
     while std.perf.now_ns() - start_ns < wait_limit_ns {
-        let (seg_cnt, buf_secs, ended) = inspect_m3u8(m3u8_path)
+        let (seg_cnt, _, ended) = inspect_m3u8(m3u8_path)
         let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
-        if is_finished && start_secs > 15.0 {
-            if ended || buf_secs >= start_secs + 4.0 {
-                ready = seg_cnt >= 1u64
-                break
-            }
-        } else {
-            if seg_cnt >= 2u64 || (seg_cnt >= 1u64 && (ended || elapsed_ms >= 2000u64)) {
-                ready = true
-                break
-            }
+        if seg_cnt >= 2u64 || (seg_cnt >= 1u64 && (ended || elapsed_ms >= 2000u64)) {
+            ready = true
+            break
         }
         if torr.sys.OsExt.cast_pid_alive(ff_pid) == 0i32 {
             let (s2, _, _) = inspect_m3u8(m3u8_path)
@@ -1404,6 +1411,7 @@ pub fn prepare_cast_media(
     .Ok(PreparedCastMedia {
         media_file_path: "",
         media_content_type: "application/x-mpegurl",
+        offset_secs: offset,
         hls_dir: hls_dir.clone(),
         hls_fmp4: use_fmp4,
         hls_cleanup_dir: move hls_dir,
@@ -1944,3 +1952,103 @@ priv fn cast_worker_loop(
         serve_cast_conn(move cfd, cast_state, bind, stop_flag)
     }
 }
+
+/// The time of the keyframe at or before `secs` in the film at `target`, where ffmpeg begins when it is asked to seek there.
+/// `secs` itself when ffprobe cannot say, or says something far from it.
+priv fn keyframe_at(ffprobe_opt: Option<str>, target: str, secs: f64) -> f64 needs { std.sys.Process } {
+    let .Some(fp) = ffprobe_opt else { return secs }
+    let cmd = std.sys.Command {
+        program: fp.clone(),
+        args: ["-v", "error", "-select_streams", "v:0", "-read_intervals", "${format_f64_3(secs)}%+#1", "-show_entries", "packet=pts_time", "-of", "csv=p=0", "-i", target.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 30_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return secs }
+    if !exit_is_zero(out.status) { return secs }
+    keyframe_said(std.text.from_utf8_lossy(out.stdout), secs)
+}
+
+/// The time that ffprobe printed for the keyframe before `secs`, or `secs` when it printed none that can be.
+pub fn keyframe_said(printed: str, secs: f64) -> f64 {
+    let first = printed.split("\n")[0].trim()
+    let read: Option<f64> = try std.num.parse_f64(first)
+    match read {
+        .Some(k) => if k >= 0.0 && k <= secs + 0.5 && k >= secs - 60.0 { k } else { secs },
+        .None => secs,
+    }
+}
+
+/// Seconds with three decimals, as ffmpeg takes them.
+pub fn format_f64_3(v: f64) -> str {
+    let ms = (std.f64.max(v, 0.0) * 1000.0).round().to_i64()
+    let frac = "${1000 + ms % 1000}"
+    "${ms / 1000}.${frac[1..]}"
+}
+
+/// The subtitles in `subs`, timed from `offset` seconds into the film, as a list that begins there plays them: new files in `dir`.
+/// A file that cannot be read or written is left out.
+priv fn shifted_subtitles(subs: [SubTrack], dir: str, offset: f64) -> Vec<SubTrack> needs { std.sys.Fs } {
+    let out: Vec<SubTrack> = []
+    for s in subs {
+        let read: Option<Vec<u8>> = try std.sys.Fs.read(s.vtt_path)
+        let .Some(bytes) = read else { continue }
+        let path = std.path.join(dir, "sub-${s.id}-from.vtt")
+        let wrote = try { std.sys.Fs.write(path, std.bytes.of_str(shift_vtt(std.text.from_utf8_lossy(bytes), offset)))?; true } catch { _ => false }
+        if wrote { out.push(SubTrack { id: s.id, name: s.name.clone(), language: s.language.clone(), vtt_path: path }) }
+    }
+    out
+}
+
+/// A WebVTT text with every cue `offset` seconds earlier. A cue that ends before 0:00 goes, and one that begins before it begins there.
+pub fn shift_vtt(text: str, offset: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    let block: Vec<str> = []
+    let lines = text.split("\n")
+    for i in 0u64..=lines.len() {
+        let whole = if i < lines.len() { lines[i].clone() } else { "" }
+        let line = if whole.ends_with("\r") { whole[..whole.len() - 1].clone() } else { whole }
+        if !line.is_empty() { block.push(line.clone()); continue }
+        if !block.is_empty() { push_shifted_block(mut out, block, offset) }
+        block.clear()
+    }
+    out.to_str() ?? ""
+}
+
+/// One block of a WebVTT text: a cue, moved `offset` seconds earlier or left out, or anything else as it is.
+priv fn push_shifted_block(mut out: std.bytes.Bytes, block: [str], offset: f64) {
+    let at = block.find_index({ l => l.contains("-->") })
+    let .Some(i) = at else {
+        for l in block { out.push_str(l); out.push_str("\n") }
+        out.push_str("\n")
+        return
+    }
+    let halves = block[i].split("-->")
+    let rest = halves[1].trim()
+    let words = rest.split(" ")
+    let (from, to) = (vtt_seconds(halves[0].trim()) - offset, vtt_seconds(words[0]) - offset)
+    if to <= 0.0 { return }
+    for j in 0u64..block.len() {
+        if j != i { out.push_str(block[j]); out.push_str("\n"); continue }
+        out.push_str("${vtt_time(std.f64.max(from, 0.0))} --> ${vtt_time(to)}")
+        for w in words[1..] { out.push_str(" "); out.push_str(w) }
+        out.push_str("\n")
+    }
+    out.push_str("\n")
+}
+
+/// The seconds of a WebVTT time: "01:02:03.456" or "02:03.456".
+priv fn vtt_seconds(t: str) -> f64 {
+    let total: f64 = 0.0
+    for part in t.split(":") { total = total * 60.0 + ((try std.num.parse_f64(part.trim())).ok() ?? 0.0) }
+    total
+}
+
+priv fn vtt_time(secs: f64) -> str {
+    let ms = (secs * 1000.0).round().to_i64()
+    let (h, m, s, f) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+    "${two(h)}:${two(m)}:${two(s)}.${"${1000 + f}"[1..]}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

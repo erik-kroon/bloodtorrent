@@ -1,0 +1,15 @@
+/// Sending a film to a TV from its middle: the list begins at a keyframe there, and the subtitles are timed from it.
+namespace torr.cast
+
+test "subtitles are timed from where the list begins, and those that end before it are left out" {
+    let vtt = "WEBVTT\r\n\r\n1\r\n00:00:05.000 --> 00:00:07.000\r\nGone\r\n\r\n2\r\n00:09:58.500 --> 00:10:02.000 line:90%\r\nStill on screen\r\n\r\n00:10:30.250 --> 00:10:31.000\r\nLater\r\n"
+    let moved = shift_vtt(vtt, 600.0)
+    assert moved == "WEBVTT\n\n2\n00:00:00.000 --> 00:00:02.000 line:90%\nStill on screen\n\n00:00:30.250 --> 00:00:31.000\nLater\n\n"
+    assert shift_vtt("WEBVTT\n\n01:02.500 --> 01:03.000\nShort times\n", 60.0).contains("00:00:02.500 --> 00:00:03.000")
+}
+
+test "the keyframe that ffprobe prints is taken when it can be one, and the place asked for when not" {
+    assert keyframe_said("596.433333\n", 600.0) == 596.433333 && keyframe_said("", 600.0) == 600.0 && keyframe_said("nonsense\n", 600.0) == 600.0
+    assert keyframe_said("700.0\n", 600.0) == 600.0 && keyframe_said("12.0\n", 600.0) == 600.0
+    assert format_f64_3(596.434333) == "596.434" && format_f64_3(0.0) == "0.000" && format_f64_3(60.0005) == "60.001"
+}

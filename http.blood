@@ -1554,8 +1554,8 @@ pub fn dispatch_http(
                 match ms_opt {
                     .Some(ms) => {
                         sess.take_status(ms)
-                        if ms.current_time > 5.0 {
-                            torr.cast.save_resume_pos(ddir, sess.source_key, ms.current_time)
+                        if sess.current_time > 5.0 {
+                            torr.cast.save_resume_pos(ddir, sess.source_key, sess.current_time)
                         }
                     },
                     .None => {
@@ -1586,7 +1586,7 @@ pub fn dispatch_http(
         return handle_cast_play(fd, req.body, ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
     }
     if m == "POST" && p == "/api/v1/cast/control" {
-        return handle_cast_control(fd, req.body, handle, cast_state, want_cast_srv)
+        return handle_cast_control(fd, req.body, ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
     }
 
     // Streamable HTTP MCP endpoint
@@ -1823,6 +1823,7 @@ pub fn exec_cast_play(
         source_key: move source_key,
         state: "LOADING",
         current_time: start_secs,
+        offset: prep.offset_secs,
         duration: prep.duration_secs,
         volume: 1.0,
         muted: false,
@@ -1855,16 +1856,13 @@ pub fn exec_cast_play(
         return .Err("superseded by a newer Cast request")
     }
 
-    match torr.cast.cast_load_media(dev.ip, dev.port, media_url, content_type, hls_format, title, start_secs, sub_base_url, prep.subtitles, sub_req) {
+    // The TV counts in the list, which begins at `offset` in the film when it was sent from the middle.
+    let list_start = if start_secs > prep.offset_secs { start_secs - prep.offset_secs } else { 0.0 }
+    match torr.cast.cast_load_media(dev.ip, dev.port, media_url, content_type, hls_format, title, list_start, sub_base_url, prep.subtitles, sub_req) {
         .Ok((ri, ms)) => {
-            sess.state = ms.player_state
-            sess.current_time = ms.current_time
-            if ms.duration > sess.duration || (sess.duration <= 0.0 && ms.duration > 0.0) {
-                sess.duration = ms.duration
-            }
+            sess.take_status(ms)
             sess.volume = ri.volume
             sess.muted = ri.muted
-            sess.active_subtitle = ms.active_subtitle
             std.sync.Shared.with_mutex(cast_state, { mut st =>
                 if st.token == token { st = sess.clone() }
             })
@@ -1912,10 +1910,13 @@ priv fn handle_cast_play(
 
 pub fn exec_cast_control(
     body: [u8],
+    ctx: ServerContext,
     handle: torr.engine.EngineHandle,
     cast_state: std.sync.Shared<std.sync.Mutex<torr.cast.CastSession>>,
+    want_local_http: std.sync.Shared<std.sync.Atomic<bool>>,
+    local_http_port: std.sync.Shared<std.sync.Atomic<u64>>,
     want_cast_srv: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Result<str, str> needs { std.sys.Fs, torr.sys.OsExt } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, torr.sys.OsExt } {
     let action = torr.sys.ascii_lower((json_str_field(body, "action") ?? "").trim())
     if action.is_empty() {
         return .Err("missing action")
@@ -1939,7 +1940,13 @@ pub fn exec_cast_control(
         }
     }
     let ddir = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.download_dir.clone() })
-    match torr.cast.cast_remote_control(ip, port, action, val_f, val_u) {
+    // A film sent from its middle has a list that begins there. A jump into it is a time of the list; one to before it needs a new
+    // list, which begins at the place jumped to.
+    if action == "seek" && sess.offset > 0.0 && (val_f ?? 0.0) + 0.5 < sess.offset {
+        return exec_cast_play(std.bytes.of_str(again_from(sess, ip, port, val_f ?? 0.0)), ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
+    }
+    let told: Option<f64> = if action == "seek" { .Some(std.f64.max((val_f ?? 0.0) - sess.offset, 0.0)) } else { val_f }
+    match torr.cast.cast_remote_control(ip, port, action, told, val_u) {
         .Some((ri, ms_opt)) => {
             sess.volume = ri.volume
             sess.muted = ri.muted
@@ -1958,8 +1965,8 @@ pub fn exec_cast_control(
                 if still_ours { want_cast_srv.with { a => a.store(false, std.sync.Ordering.Release) } }
             } else if ms_opt is .Some(ms) {
                 sess.take_status(ms)
-                if ms.current_time > 5.0 {
-                    torr.cast.save_resume_pos(ddir, sess.source_key, ms.current_time)
+                if sess.current_time > 5.0 {
+                    torr.cast.save_resume_pos(ddir, sess.source_key, sess.current_time)
                 }
             }
             // A newer Cast request may have come while the TV answered.
@@ -1975,11 +1982,14 @@ pub fn exec_cast_control(
 priv fn handle_cast_control(
     fd: std.os.Fd,
     body: [u8],
+    ctx: ServerContext,
     handle: torr.engine.EngineHandle,
     cast_state: std.sync.Shared<std.sync.Mutex<torr.cast.CastSession>>,
+    want_local_http: std.sync.Shared<std.sync.Atomic<bool>>,
+    local_http_port: std.sync.Shared<std.sync.Atomic<u64>>,
     want_cast_srv: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { std.sys.Fs, std.sys.Net, torr.sys.OsExt } {
-    match exec_cast_control(body, handle, cast_state, want_cast_srv) {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, torr.sys.OsExt } {
+    match exec_cast_control(body, ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv) {
         .Ok(j) => send_json(fd, 200u16, j),
         .Err(msg) => send_error_json(fd, 400u16, "cast_error", msg),
     }
@@ -2537,4 +2547,25 @@ priv fn load_ui_html(home_dir: str) -> str needs { std.sys.Fs, std.sys.Process }
         }
     }
     "<!doctype html><html><head><title>BloodTorrent</title></head><body><h1>BloodTorrent daemon running</h1></body></html>"
+}
+
+/// What `exec_cast_play` is asked to send the film of `sess` again with, from `secs` into it, to the TV at `ip` and `port`: for a
+/// jump to before where its list begins.
+priv fn again_from(sess: torr.cast.CastSession, ip: str, port: u16, secs: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    let words = sess.source_key.split(":")
+    if sess.source_kind == "torrent" && words.len() == 2 {
+        out.push_str("{\"torrent_id\":")
+        torr.sys.push_json_str(mut out, words[0])
+        out.push_str(",\"file_index\":${words[1]}")
+    } else {
+        out.push_str("{\"file_path\":")
+        torr.sys.push_json_str(mut out, sess.source_key)
+    }
+    out.push_str(",\"device_ip\":")
+    torr.sys.push_json_str(mut out, ip)
+    out.push_str(",\"device_port\":$port,\"start_secs\":${torr.cast.format_f64_3(secs)}")
+    if sess.active_subtitle is .Some(t) { out.push_str(",\"subtitle_track\":$t") }
+    out.push_str("}")
+    out.to_str() ?? "{}"
 }
