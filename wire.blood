@@ -30,6 +30,10 @@ pub const MSG_EXTENDED: u8 = 20u8
 pub const EXT_HANDSHAKE: u8 = 0u8
 pub const OUR_UT_METADATA_ID: u8 = 1u8
 pub const OUR_UT_PEX_ID: u8 = 2u8
+/// Short notes between two people who watch the same torrent together; what they say is theirs, the engine only carries it.
+pub const OUR_TOGETHER_ID: u8 = 3u8
+/// The most one note may say.
+pub const TOGETHER_MOST: u64 = 4096u64
 pub const METADATA_PIECE_SIZE: u64 = 16384u64
 
 /// Write a 68-byte BEP 3 handshake advertising BEP 10 (extensions) + BEP 6 (Fast) + BEP 5 (DHT).
@@ -131,12 +135,17 @@ pub fn write_piece_header(mut out: std.bytes.Bytes, piece: u32, begin: u32, data
     out.push_u32_be(begin)
 }
 
-/// Write a BEP 10 extended handshake advertising `ut_metadata` and `ut_pex`, plus `metadata_size` if known.
-pub fn write_ext_handshake(mut out: std.bytes.Bytes, metadata_size: Option<u64>, reqq: u32) {
+/// Write a BEP 10 extended handshake advertising `ut_metadata` and `ut_pex`, plus `metadata_size` if known,
+/// and `together` only when this torrent is watched together.
+pub fn write_ext_handshake(mut out: std.bytes.Bytes, metadata_size: Option<u64>, reqq: u32, together: bool) {
     let payload = std.bytes.Bytes.with_capacity(128u64)
     payload.push_byte('d')
     torr.bencode.push_str(mut payload, "m")
     payload.push_byte('d')
+    if together {
+        torr.bencode.push_str(mut payload, "together")
+        torr.bencode.push_int(mut payload, OUR_TOGETHER_ID.to_i64())
+    }
     torr.bencode.push_str(mut payload, "ut_metadata")
     torr.bencode.push_int(mut payload, OUR_UT_METADATA_ID.to_i64())
     torr.bencode.push_str(mut payload, "ut_pex")
@@ -209,10 +218,19 @@ pub fn write_ut_metadata_reject(mut out: std.bytes.Bytes, peer_ext_id: u8, piece
     out.push_bytes(hdr)
 }
 
+/// Write one `together` note: what `says` is, the engine does not look at.
+pub fn write_together(mut out: std.bytes.Bytes, peer_ext_id: u8, says: [u8]) {
+    out.push_u32_be((2u64 + says.len()).to_u32())
+    out.push_byte(MSG_EXTENDED)
+    out.push_byte(peer_ext_id)
+    out.push_bytes(says)
+}
+
 @derive(Copy)
 pub struct PeerExtInfo {
     pub ut_metadata_id: u8
     pub ut_pex_id: u8
+    pub together_id: u8
     pub metadata_size: u64
     pub reqq: u32
 }
@@ -221,6 +239,7 @@ pub fn parse_ext_handshake(payload: [u8]) -> Option<PeerExtInfo> {
     let node = try { torr.bencode.parse(payload)? } catch { _ => return .None }
     let ut_meta: u8 = 0u8
     let ut_pex: u8 = 0u8
+    let together: u8 = 0u8
     if node.dict_get("m") is .Some(m) {
         if m.dict_get("ut_metadata") is .Some(v) {
             let id = v.as_int() ?? 0i64
@@ -232,6 +251,12 @@ pub fn parse_ext_handshake(payload: [u8]) -> Option<PeerExtInfo> {
             let id = v.as_int() ?? 0i64
             if id > 0i64 && id < 256i64 {
                 ut_pex = id.to_u8()
+            }
+        }
+        if m.dict_get("together") is .Some(v) {
+            let id = v.as_int() ?? 0i64
+            if id > 0i64 && id < 256i64 {
+                together = id.to_u8()
             }
         }
     }
@@ -249,7 +274,7 @@ pub fn parse_ext_handshake(payload: [u8]) -> Option<PeerExtInfo> {
             reqq = q.to_u32()
         }
     }
-    .Some(PeerExtInfo { ut_metadata_id: ut_meta, ut_pex_id: ut_pex, metadata_size: meta_sz, reqq })
+    .Some(PeerExtInfo { ut_metadata_id: ut_meta, ut_pex_id: ut_pex, together_id: together, metadata_size: meta_sz, reqq })
 }
 
 @derive(Copy)

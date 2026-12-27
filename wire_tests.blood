@@ -1,0 +1,82 @@
+/// The extended handshake that says whether a torrent is watched together, and the notes that go along when it is.
+namespace torr.wire
+
+/// The payload of the one extended message in `out`, after its length, its id and its extension's id.
+priv fn ext_payload_of(out: std.bytes.Bytes) -> Vec<u8> {
+    out.view_range(6u64, out.len()).to_vec()
+}
+
+priv fn has(hay: [u8], needle: [u8]) -> bool {
+    std.bytes.find(hay, 0u64, hay.len(), needle) < hay.len()
+}
+
+test "a handshake says nothing of watching together unless the torrent is" {
+    let out = std.bytes.Bytes.new()
+    write_ext_handshake(mut out, .Some(1234u64), 512u32, false)
+    assert torr.sys.read_u32_be(out, 0u64).to_u64() == out.len() - 4u64
+    assert out.byte(4u64) == MSG_EXTENDED && out.byte(5u64) == EXT_HANDSHAKE
+    let payload = ext_payload_of(out)
+    assert !has(payload, b"together")
+    assert has(payload, b"d1:md11:ut_metadatai1e6:ut_pexi2ee")
+    let .Some(info) = parse_ext_handshake(payload) else { fail NotFound {} }
+    assert info.together_id == 0u8 && info.ut_metadata_id == OUR_UT_METADATA_ID && info.ut_pex_id == OUR_UT_PEX_ID
+    assert info.metadata_size == 1234u64 && info.reqq == 512u32
+}
+
+test "a handshake of a torrent that is watched together says so first, and what is said comes back" {
+    let out = std.bytes.Bytes.new()
+    write_ext_handshake(mut out, .None, 250u32, true)
+    assert torr.sys.read_u32_be(out, 0u64).to_u64() == out.len() - 4u64
+    let payload = ext_payload_of(out)
+    // The keys of a bencoded dictionary are sorted: "together" < "ut_metadata" < "ut_pex".
+    assert has(payload, b"d1:md8:togetheri3e11:ut_metadatai1e6:ut_pexi2ee")
+    assert !has(payload, b"metadata_size")
+    let .Some(info) = parse_ext_handshake(payload) else { fail NotFound {} }
+    assert info.together_id == OUR_TOGETHER_ID && info.ut_metadata_id == OUR_UT_METADATA_ID && info.ut_pex_id == OUR_UT_PEX_ID
+    assert info.metadata_size == 0u64 && info.reqq == 250u32
+}
+
+test "an id for together that cannot be one is taken as none, and the rest of the handshake still counts" {
+    for (said, id) in [
+        ("d1:md8:togetheri7eee", 7u8),
+        ("d1:md8:togetheri255eee", 255u8),
+        ("d1:md8:togetheri0eee", 0u8),
+        ("d1:md8:togetheri256eee", 0u8),
+        ("d1:md8:togetheri-3eee", 0u8),
+        ("d1:md8:togetheri99999999999999eee", 0u8),
+        ("d1:md8:together3:abcee", 0u8),
+        ("d1:md8:togetherleee", 0u8),
+        ("d1:m8:togethere", 0u8),
+        ("d1:mlee", 0u8),
+        ("de", 0u8),
+    ] {
+        let .Some(info) = parse_ext_handshake(std.bytes.of_str(said)) else { fail NotFound {} }
+        assert info.together_id == id
+    }
+    let .Some(mixed) = parse_ext_handshake(std.bytes.of_str("d1:md8:togetheri300e6:ut_pexi9ee4:reqqi64ee")) else { fail NotFound {} }
+    assert mixed.together_id == 0u8 && mixed.ut_pex_id == 9u8 && mixed.reqq == 64u32
+    for broken in ["", "d1:md8:togetheri3ee", "d1:md8:togetheri3", "x", "i3e"] {
+        if parse_ext_handshake(std.bytes.of_str(broken)) is .Some(info) {
+            // Whatever a broken handshake is read as, it never says together.
+            assert info.together_id == 0u8
+        }
+    }
+}
+
+test "a note is framed as an extended message to the id the peer gave, with what it says as it is" {
+    let out = std.bytes.Bytes.new()
+    write_together(mut out, 7u8, std.bytes.of_str("hello"))
+    let want: Vec<u8> = b"\x00\x00\x00\x07\x14\x07hello"
+    assert out.view_of() == want.view_of()
+    let empty = std.bytes.Bytes.new()
+    write_together(mut empty, 3u8, [])
+    let want_empty: Vec<u8> = b"\x00\x00\x00\x02\x14\x03"
+    assert empty.view_of() == want_empty.view_of()
+    // Any bytes at all go as they are, also those that are not text, and the largest a note may be.
+    let raw: Vec<u8> = [(i % 256u64).to_u8() for i in 0u64..TOGETHER_MOST]
+    let big = std.bytes.Bytes.new()
+    write_together(mut big, 200u8, raw)
+    assert big.len() == 6u64 + TOGETHER_MOST && torr.sys.read_u32_be(big, 0u64).to_u64() == 2u64 + TOGETHER_MOST
+    assert big.byte(4u64) == MSG_EXTENDED && big.byte(5u64) == 200u8
+    assert big.view_range(6u64, big.len()) == raw.view_of()
+}

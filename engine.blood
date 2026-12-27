@@ -1560,7 +1560,7 @@ priv fn process_peer_inbox(
                 .Some(m) => .Some(m.raw_info.len()),
                 .None => .None,
             }
-            torr.wire.write_ext_handshake(mut r.peers[slot].outbox, msz, 512u32)
+            torr.wire.write_ext_handshake(mut r.peers[slot].outbox, msz, 512u32, false)
             r.peers[slot].ext_sent = true
         }
         // Send Bitfield / HaveAll / HaveNone + Unchoke
