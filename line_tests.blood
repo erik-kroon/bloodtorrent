@@ -69,7 +69,7 @@ test "nothing is held any longer once nobody waits, and it begins anew for anoth
     assert !l.holds(.Some((1u64, 0u64)), 5_901u64 * MS)
 }
 
-test "what a trial found is true for the other one too, so the two can take turns without another" {
+test "on a line that is too narrow the two can take turns, and whichever is first has all of it" {
     let l = Line {}
     let (bytes, now): (u64, u64) = (0, 0)
     // The line is too narrow for both.
@@ -125,4 +125,70 @@ test "what a reader waited for is not fetched before all else once that reader h
         let failed: Vec<str> = [s.0.clone() for s in seen.steps if !s.1]
         assert std.text.join(failed, "; ") == ""
     }
+}
+
+test "a download that begins slowly is not taken for one that leaves room" {
+    let l = Line {}
+    let (bytes, now, held): (u64, u64, u64) = (0, 5, 0)
+    // By itself the first comes to twelve megabytes a second within four seconds. Beside another it has half of the line.
+    for i in 0u64..500u64 {
+        now += 20u64 * MS
+        let holds = l.holds(.Some((0u64, bytes)), now)
+        bytes += (if holds { std.num.min(i * 60_000u64, 12_000_000u64) } else { std.num.min(i * 60_000u64, 6_000_000u64) }) / 50u64
+        if holds { held += 20u64 }
+    }
+    // For all of the ten seconds but the trial.
+    assert held > 8_000u64 && held < 8_800u64
+}
+
+test "who has just connected is asked for little, and for more with every block that came" {
+    let block = torr.metainfo.BLOCK_LEN.to_u64()
+    assert new_window(0u64) == 3u64 && new_window(block - 1u64) == 3u64
+    assert new_window(block) == 5u64 && new_window(block * 3u64) == 9u64
+    assert new_window(block * 1000u64) == STREAM_WINDOW_LEAST
+}
+
+/// Lets the first torrent have `alone` bytes a second by itself and `beside` next to another for so many seconds, and says for how long the
+/// other was held back in the last of them.
+priv fn goes(mut l: Line, who: u64, mut at: (u64, u64), seconds: u64, rates: (u64, u64)) -> u64 {
+    let held: u64 = 0u64
+    for i in 0u64..seconds * 50u64 {
+        at.0 += 20u64 * MS
+        let holds = l.holds(.Some((who, at.1)), at.0)
+        at.1 += (if holds { rates.0 } else { rates.1 }) / 50u64
+        if holds && i >= (seconds - 1u64) * 50u64 { held += 20u64 }
+    }
+    held
+}
+
+test "there can be room beside one that wants little of the line, and none beside another that wants all of it" {
+    let l = Line {}
+    let at: (u64, u64) = (5u64, 0u64)
+    // The good one has not much to ask for yet, and gets it beside the light one too.
+    assert goes(mut l, 0u64, mut at, 6u64, (5_000_000u64, 5_000_000u64)) == 0u64
+    // The light one could have twelve megabytes a second. What was found out about the other says nothing of it.
+    assert goes(mut l, 1u64, mut at, 6u64, (12_000_000u64, 6_000_000u64)) == 1000u64
+    assert goes(mut l, 0u64, mut at, 2u64, (5_000_000u64, 5_000_000u64)) == 0u64
+    assert goes(mut l, 1u64, mut at, 2u64, (12_000_000u64, 6_000_000u64)) == 1000u64
+}
+
+test "room that is not there any more is not given any more" {
+    let l = Line {}
+    let at: (u64, u64) = (5u64, 0u64)
+    assert goes(mut l, 0u64, mut at, 6u64, (8_000_000u64, 8_000_000u64)) == 0u64
+    // The other one has found more people, and takes half of the line now.
+    assert goes(mut l, 0u64, mut at, 4u64, (8_000_000u64, 4_000_000u64)) == 1000u64
+}
+
+test "the other one begins slowly in a trial too, so the end of it counts" {
+    let l = Line {}
+    let (bytes, now, alone): (u64, u64, u64) = (0, 5, 0)
+    // The first has twelve megabytes a second. The other needs a second until it takes half of them.
+    for _ in 0u64..320u64 {
+        now += 20u64 * MS
+        let holds = l.holds(.Some((0u64, bytes)), now)
+        alone = if holds { 0u64 } else { alone + 20u64 }
+        bytes += (12_000_000u64 - std.num.min(alone, 1000u64) * 6000u64) / 50u64
+    }
+    assert l.holds(.Some((0u64, bytes)), now + 20u64 * MS)
 }

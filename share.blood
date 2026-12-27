@@ -1,0 +1,87 @@
+/// Who is asked for what a reader waits for. A piece is only here when its last block is, so it must not hang on somebody far away, or slow, or
+/// who still has a lot to send of what was asked for before. So it is worked out how soon all who have it can bring it together, and
+/// everybody gets as much as they can bring by then: somebody fast a lot, somebody slow a little, and who would come too late nothing.
+namespace torr.engine
+
+/// How long a question to somebody and its answer take, in nanoseconds, or 0 while nobody knows. An answer includes what they had to send
+/// before it, and the queue on a line that is full, so only the shortest says how far away they are. That may grow, but slowly: taken for a
+/// longer way, a queue would be filled with more, and grow without an end.
+@derive(Copy)
+pub struct Way { pub shortest: u64 = 0, priv lately: u64 = 0, priv since: u64 = 0 }
+
+priv const COUNTS_NS: u64 = 30_000_000_000u64
+
+pub fn Way.took(mut w: Way, took: u64, now: u64) {
+    if w.shortest == 0u64 || took < w.shortest { w.shortest = took }
+    if w.lately == 0u64 || took < w.lately { w.lately = took }
+    if sat_sub(now, w.since) > COUNTS_NS {
+        if w.since > 0u64 { w.shortest = std.num.min(w.lately, w.shortest + w.shortest / 4u64) }
+        w.lately = took
+        w.since = now
+    }
+}
+
+/// How fast somebody sends, in bytes a second, from one look to the next. Nobody shows at once what they can do: a connection carries more with
+/// every way there and back, for as long as it is asked for more than it carries. So it is taken as rising until it has not risen for a few looks.
+@derive(Copy)
+pub struct Pace { pub bps: u64 = 0, pub settled: bool = false, priv most: u64 = 0, priv even: u64 = 0 }
+
+/// So many looks without anything new, and by how much faster it has to be to count as new: a quarter.
+priv const EVEN: u64 = 4
+
+pub fn Pace.saw(mut p: Pace, bps: u64) {
+    if bps > p.most + p.most / 4u64 { p.most = bps; p.even = 0 } else { p.even += 1 }
+    if p.even >= EVEN { p.settled = true }
+    // While it rises an average over a longer time is always behind.
+    p.bps = if p.bps == 0u64 { bps } else if !p.settled && bps > p.bps { (p.bps + bps) / 2u64 } else { (p.bps * 3u64 + bps) / 4u64 }
+}
+
+/// What is known of somebody who sends: how long a question and its answer take, in nanoseconds, how many bytes come from them a second,
+/// and how many they have to send yet before anything that is asked for now.
+@derive(Copy, Eq, Show)
+pub struct Sender {
+    pub away: u64
+    pub bps: u64
+    pub owes: u64 = 0
+    /// How fast they are is known for sure, and does not rise any more.
+    pub settled: bool = true
+}
+
+/// Nobody waits longer than this for a piece.
+priv const A_MINUTE: u64 = 60_000_000_000u64
+
+/// How many bytes, beyond what they owe, are here from them within so long.
+pub fn Sender.brings(s: Sender, within: u64) -> u64 { sat_sub(sat_sub(within, s.away) / 1000u64 * s.bps / 1_000_000u64, s.owes) }
+
+/// How long it takes until `bytes` more are here from them.
+pub fn Sender.takes(s: Sender, bytes: u64) -> u64 { s.away.saturating_add((s.owes.saturating_add(bytes)).saturating_mul(1000u64) / std.num.max(s.bps, 1u64) * 1_000_000u64) }
+
+/// How soon all of them together can have `bytes` here. The longest there is when there is nobody.
+pub fn soonest(all: [Sender], bytes: u64) -> u64 {
+    let (low, high): (u64, u64) = (0u64, A_MINUTE)
+    // To about a thousandth of a second.
+    for _ in 0u64..16u64 {
+        let mid = (low + high) / 2u64
+        let sum: u64 = 0u64
+        for s in all { sum += s.brings(mid) }
+        if sum >= bytes { high = mid } else { low = mid }
+    }
+    high
+}
+
+/// How many bytes one of them is asked for when `left` are to be had of all: what they can bring by the time that all are done, and a little more,
+/// since nobody knows any of this for sure. At least one block for whoever is not too late for that.
+pub fn Sender.share(s: Sender, all: [Sender], left: u64, block: u64) -> u64 {
+    if left == 0u64 { return 0u64 }
+    let by = soonest(all, left)
+    let mine = s.brings(by + by / 8u64) / block * block
+    if mine == 0u64 && s.takes(block) <= by + by / 4u64 { block } else { mine }
+}
+
+/// How much is asked of somebody at once: enough that they never wait for the next question, and no more. All of it comes before what is
+/// asked for later, so a long queue is a long wait for whoever jumps. A little more than fills the way there and back, so that somebody who
+/// can send faster than they did so far gets to show it, and a good deal more for as long as they get faster and faster.
+pub fn Sender.queue(s: Sender) -> u64 {
+    let long = if s.settled { s.away + s.away / 4u64 + 50_000_000u64 } else { s.away.saturating_mul(2u64).saturating_add(60_000_000u64) }
+    std.num.min(long, 1_000_000_000u64) / 1000u64 * s.bps / 1_000_000u64
+}

@@ -1477,7 +1477,7 @@ pub fn dispatch_http(
             if act == "together" || act == "peers" {
                 return serve_together(fd, m, segs, req.body, handle)
             }
-            if m == "POST" && (act == "pause" || act == "resume" || act == "recheck" || act == "lead" || act == "follow") {
+            if m == "POST" && (act == "pause" || act == "resume" || act == "recheck" || act == "lead" || act == "hurry" || act == "follow") {
                 let ih_opt = std.sync.Shared.with_mutex(handle.shared, { mut st =>
                     match lookup_torrent(st.snapshot, id_key) {
                         .Some(idx) => Option<torr.sys.InfoHash>.Some(st.snapshot.torrents[idx].info_hash),
@@ -1489,7 +1489,7 @@ pub fn dispatch_http(
                 }
                 if act == "pause" { handle.send_cmd(torr.engine.EngineCmd.Pause { info_hash: ih }) }
                 else if act == "resume" { handle.send_cmd(torr.engine.EngineCmd.Resume { info_hash: ih }) }
-                else if act == "lead" || act == "follow" { handle.send_cmd(torr.engine.EngineCmd.Lead { info_hash: ih, leads: act == "lead" }) }
+                else if act == "lead" || act == "hurry" || act == "follow" { handle.send_cmd(torr.engine.EngineCmd.Lead { info_hash: ih, leads: act != "follow", hurries: act == "hurry" }) }
                 else { handle.send_cmd(torr.engine.EngineCmd.Recheck { info_hash: ih }) }
                 std.time.sleep(std.time.millis(10i64))
                 let snap = std.sync.Shared.with_mutex(handle.shared, { mut st => st.snapshot.clone() })

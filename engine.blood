@@ -21,6 +21,9 @@ pub struct InFlightPiece {
     pub num_blocks: u32
     pub block_state: Vec<u8> // 0=free, 1=requested, 2=received
     pub asked_ns: Vec<u64> // when each block was last requested
+    pub asked_of: Vec<u64> // the slot of the peer that was asked last
+    pub due_ns: Vec<u64> // by when it should be here from them at the latest
+    pub eta_ns: Vec<u64> // and when it is expected
     pub asks: Vec<u8> // and of how many peers since it was free
     pub next_block: u32
     pub missing_blocks: u32
@@ -81,6 +84,11 @@ pub struct Peer {
     pub strikes: u32
     pub parole: bool
     pub meta_requested: bool
+    pub way: Way = Way {}
+    pub pace: Pace = Pace {}
+    pub greeted_ns: u64 = 0u64 // when the connection was there and we said who we are
+    pub owed: u64 = 0u64 // bytes that were cancelled and can still come, and when that was
+    pub owed_ns: u64 = 0u64
 }
 
 pub struct MetaDownload {
@@ -208,7 +216,7 @@ pub enum EngineCmd {
     PeersDiscovered { info_hash: torr.sys.InfoHash, peers: Vec<torr.wire.CompactPeer> }
     Pause { info_hash: torr.sys.InfoHash }
     Resume { info_hash: torr.sys.InfoHash }
-    Lead { info_hash: torr.sys.InfoHash, leads: bool }
+    Lead { info_hash: torr.sys.InfoHash, leads: bool, hurries: bool }
     Leave { info_hash: torr.sys.InfoHash, id: u64 }
     Recheck { info_hash: torr.sys.InfoHash }
     Remove { info_hash: torr.sys.InfoHash, delete_files: bool }
@@ -242,6 +250,8 @@ pub struct Torrent {
     pub waited_pieces: Vec<u32> // what readers wait for, the latest last
     pub leads: bool // what its readers wait for goes before all that other torrents fetch: see `line.blood`
     pub held: bool // it makes room for another now, and asks nobody for anything
+    pub hurries: bool = false // somebody waits for a picture of it, and until then nothing else is fetched
+    pub hurried_ns: u64 = 0u64 // since when
     pub stream_cursor_piece: u32
     pub stream_file_first: u32
     pub stream_file_last: u32
@@ -288,6 +298,9 @@ pub struct Reactor {
     pub together_heard: Vec<TogetherNote> = []
     pub line: Line = Line.new()
     pub line_ns: u64 = 0u64
+    pub all_pace: Pace = Pace {} // how fast all torrents come in together, how much that was at the last look, and when that was
+    pub all_bytes: u64 = 0u64
+    pub all_ns: u64 = 0u64
 }
 
 /// Handle used by the HTTP server and CLI to communicate with the running reactor.
@@ -472,13 +485,14 @@ priv fn peer_has_in_flight(p: Peer, piece: u32, begin: u32) -> bool {
 }
 
 /// True O(1) FIFO removal from peer's in-flight queue (no swap_remove destroying FIFO order!).
-priv fn peer_pop_in_flight(mut p: Peer, piece: u32, begin: u32) {
+priv fn peer_pop_in_flight(mut p: Peer, piece: u32, begin: u32) -> Option<u64> {
     let n = p.in_flight_reqs.len()
     let h = p.req_head
     if h >= n {
-        return
+        return .None
     }
     if p.in_flight_reqs[h].piece == piece && p.in_flight_reqs[h].begin == begin {
+        let sent = p.in_flight_reqs[h].sent_ns
         p.req_head = h + 1u64
         if p.req_head == n {
             p.in_flight_reqs.clear()
@@ -491,19 +505,32 @@ priv fn peer_pop_in_flight(mut p: Peer, piece: u32, begin: u32) {
             p.in_flight_reqs.truncate(rem)
             p.req_head = 0u64
         }
-        return
+        return .Some(sent)
     }
     // Out-of-order fallback: compact out the matched slot preserving FIFO order of all other entries!
     for i in (h + 1u64)..n {
         if p.in_flight_reqs[i].piece == piece && p.in_flight_reqs[i].begin == begin {
+            let sent = p.in_flight_reqs[i].sent_ns
             for j in i..(n - 1u64) {
                 p.in_flight_reqs[j] = p.in_flight_reqs[j + 1u64]
             }
             let _ = try { p.in_flight_reqs.pop()? } catch { _ => InFlightReq { piece: 0u32, begin: 0u32, len: 0u32, sent_ns: 0u64 } }
-            return
+            return .Some(sent)
         }
     }
+    .None
 }
+
+/// What is known of a peer as somebody who sends. Of one who has not sent anything yet, what is usual.
+priv fn sender_of(p: Peer, now_ns: u64) -> Sender {
+    let bps = if p.est_bps > 0u64 { p.est_bps } else { USUAL_BPS }
+    // What was cancelled may be on its way all the same, and is through after as long as it takes.
+    let owed = sat_sub(p.owed, sat_sub(now_ns, p.owed_ns) / 1000u64 * bps / 1_000_000u64)
+    Sender { away: if p.way.shortest > 0u64 { p.way.shortest } else { USUAL_AWAY_NS }, bps, owes: peer_in_flight_len(p) * torr.metainfo.BLOCK_LEN.to_u64() + owed, settled: p.pace.settled }
+}
+priv const USUAL_BPS: u64 = 250_000u64
+priv const USUAL_AWAY_NS: u64 = 150_000_000u64
+
 
 priv fn poll_rw_interest() -> std.sys.Interest {
     std.sys.Interest.of(.Readable).with(.Writable)
@@ -790,8 +817,26 @@ priv const URGENT_WAITED: u64 = 12u64
 
 /// Blocks requested of one peer at once while a reader streams, at least. `stream_request_window` says how many at most.
 priv const STREAM_WINDOW_LEAST: u64 = 16u64
-/// A block that a reader needs soon is late after this long, and after twice as long each time it was requested once more.
-priv const LATE_NS: u64 = 400_000_000u64
+/// And of one that has only just connected. A new connection begins slowly, whoever is at its other end, and carries more with every
+/// round trip. So it is asked for little first, and for more with every block that came: then the first pieces are shared by everybody who
+/// is there, instead of waiting for the one who was there first.
+priv const NEW_WINDOW: u64 = 3u64
+/// Two blocks at once, however slow somebody is: while one is on its way, the next is asked for already.
+priv const LEAST_WINDOW: u64 = 2u64
+priv const FEW: u64 = 6u64
+priv fn new_window(received: u64) -> u64 { std.num.min(NEW_WINDOW + received / torr.metainfo.BLOCK_LEN.to_u64() * 2u64, STREAM_WINDOW_LEAST) }
+/// Somebody who has never sent anything yet is late sooner. Who has just connected can take half a second for the first block, and of the
+/// first pieces of a film every one is waited for.
+priv const SILENT_LATE_NS: u64 = 90_000_000u64
+/// How long the block is waited for that somebody is asked for after `more` others, before somebody else is asked for it as well: half as long
+/// again as it should take. Each time after that it is longer, since what is owed by then is.
+priv fn due_in(s: Sender, more: u64) -> u64 {
+    let should = s.takes((more + 1u64) * torr.metainfo.BLOCK_LEN.to_u64())
+    std.num.min(std.num.max(should + should / 2u64 + 40_000_000u64, 100_000_000u64), LATE_MOST_NS)
+}
+priv const LATE_MOST_NS: u64 = 3_000_000_000u64
+priv const SOONER_NS: u64 = 60_000_000u64
+
 /// How many of the next missing pieces after the reader are watched for late blocks.
 priv const WATCHED_PIECES: u32 = 4u32
 /// Late blocks requested of one peer at once.
@@ -811,14 +856,16 @@ priv fn effective_window(r: Reactor, tidx: u64, slot: u64) -> u64 {
             unchoked += 1u64
         }
     }
-    // As much as the peer sends in half a second: less leaves it idle for part of every round trip. A seek takes back what was
-    // requested for the old place, and a block that is late is requested elsewhere too, so a deep pipeline does not hold up a reader.
+    // As much as fills the way there and back and a little more, so that they are never idle and can show that they send faster, and no more:
+    // whatever is asked for later comes after all of that. See `Sender.queue`.
     let most = std.num.min(r.config.stream_request_window, p_reqq)
-    let bps = r.peers[slot].est_bps
-    if unchoked == 0u64 || bps == 0u64 {
-        return std.num.min(STREAM_WINDOW_LEAST, most)
+    if unchoked == 0u64 || r.peers[slot].est_bps == 0u64 {
+        return std.num.min(new_window(r.peers[slot].bytes_recv), most)
     }
-    std.num.min(std.num.max(bps / 2u64 / torr.metainfo.BLOCK_LEN.to_u64(), STREAM_WINDOW_LEAST), most)
+    let s = sender_of(r.peers[slot], 0u64)
+    // Many fill the line together, each as they are. Only where there are few does it matter that one of them could send much faster.
+    if unchoked > FEW { s.settled = true }
+    std.num.min(std.num.max(s.queue() / torr.metainfo.BLOCK_LEN.to_u64(), LEAST_WINDOW), most)
 }
 
 /// Ensure an `InFlightPiece` slot exists for `piece`, with a buffer to put it together in.
@@ -863,6 +910,9 @@ priv fn ensure_in_flight(mut r: Reactor, tidx: u64, piece: u32, owner_peer: u64)
                 r.torrents[tidx].in_flight[i].block_state = Vec.filled<u8>(nb, 0u8)
             }
             r.torrents[tidx].in_flight[i].asked_ns = Vec.filled<u64>(nb, 0u64)
+            r.torrents[tidx].in_flight[i].asked_of = Vec.filled<u64>(nb, 0u64)
+            r.torrents[tidx].in_flight[i].due_ns = Vec.filled<u64>(nb, 0u64)
+            r.torrents[tidx].in_flight[i].eta_ns = Vec.filled<u64>(nb, 0u64)
             r.torrents[tidx].in_flight[i].asks = Vec.filled<u8>(nb, 0u8)
             r.torrents[tidx].in_flight[i].next_block = 0u32
             r.torrents[tidx].in_flight[i].missing_blocks = nblocks
@@ -882,6 +932,9 @@ priv fn ensure_in_flight(mut r: Reactor, tidx: u64, piece: u32, owner_peer: u64)
                 num_blocks: nblocks,
                 block_state: Vec.filled<u8>(nblocks.to_u64(), 0u8),
                 asked_ns: Vec.filled<u64>(nblocks.to_u64(), 0u64),
+                asked_of: Vec.filled<u64>(nblocks.to_u64(), 0u64),
+                due_ns: Vec.filled<u64>(nblocks.to_u64(), 0u64),
+                eta_ns: Vec.filled<u64>(nblocks.to_u64(), 0u64),
                 asks: Vec.filled<u8>(nblocks.to_u64(), 0u8),
                 next_block: 0u32,
                 missing_blocks: nblocks,
@@ -901,6 +954,53 @@ priv fn ensure_in_flight(mut r: Reactor, tidx: u64, piece: u32, owner_peer: u64)
     r.torrents[tidx].in_flight_slot[pu] = slot.to_i32()
     r.torrents[tidx].active_in_flight += 1u32
     .Some(slot)
+}
+
+priv fn block_bytes() -> u64 { torr.metainfo.BLOCK_LEN.to_u64() }
+
+/// Asks peer `slot` for block `bu` of the piece in `islot`.
+priv fn ask_block(mut r: Reactor, tidx: u64, slot: u64, islot: u64, bu: u64, now_ns: u64) {
+    let me = sender_of(r.peers[slot], now_ns)
+    let (piece, begin) = (r.torrents[tidx].in_flight[islot].piece, bu.to_u32() * torr.metainfo.BLOCK_LEN)
+    let blen = std.num.min(r.torrents[tidx].in_flight[islot].piece_len - begin, torr.metainfo.BLOCK_LEN)
+    r.torrents[tidx].in_flight[islot].block_state[bu] = 1u8
+    r.torrents[tidx].in_flight[islot].asked_ns[bu] = now_ns
+    r.torrents[tidx].in_flight[islot].asked_of[bu] = slot
+    r.torrents[tidx].in_flight[islot].due_ns[bu] = now_ns + due_in(me, 0u64)
+    r.torrents[tidx].in_flight[islot].eta_ns[bu] = now_ns + me.takes(block_bytes())
+    r.torrents[tidx].in_flight[islot].asks[bu] = 1u8
+    torr.wire.write_request(mut r.peers[slot].outbox, piece, begin, blen)
+    r.peers[slot].in_flight_reqs.push(InFlightReq { piece, begin, len: blen, sent_ns: now_ns })
+}
+
+/// Asks for every block of the urgent pieces that nobody was asked for yet, the most urgent piece first, each of whoever would have it here
+/// first with all that they were asked for before. So none is left for later, and nobody slow or far away holds up the rest.
+priv fn share_out(mut r: Reactor, tidx: u64, now_ns: u64) {
+    // One that makes room for another asks nobody for anything.
+    if r.torrents[tidx].held || r.torrents[tidx].paused { return }
+    let block = torr.metainfo.BLOCK_LEN.to_u64()
+    let who: Vec<u64> = [s for s in 0u64..r.peers.len() if r.peers[s].alive && r.peers[s].torrent_idx == tidx && r.peers[s].handshake_done && !r.peers[s].peer_choking]
+    let all: Vec<Sender> = [sender_of(r.peers[s], now_ns) for s in who]
+    for piece in r.torrents[tidx].urgent_pieces.clone() {
+        let pu = piece.to_u64()
+        if pu >= r.torrents[tidx].have_pieces.len() || r.torrents[tidx].have_pieces[pu] || r.torrents[tidx].exclusive_only[pu] { continue }
+        let .Some(islot) = ensure_in_flight(mut r, tidx, piece, 0u64) else { continue }
+        if r.torrents[tidx].in_flight[islot].verifying { continue }
+        for bu in 0u64..r.torrents[tidx].in_flight[islot].block_state.len() {
+            if r.torrents[tidx].in_flight[islot].block_state[bu] != 0u8 { continue }
+            let best: Option<u64> = .None
+            for i in 0u64..all.len() {
+                // As many as a peer says that it takes, and new ones a few, since nobody knows yet what they can do.
+                let most = if r.peers[who[i]].est_bps == 0u64 { new_window(r.peers[who[i]].bytes_recv) } else { r.peers[who[i]].peer_reqq.to_u64() }
+                if peer_in_flight_len(r.peers[who[i]]) >= most || !peer_has_piece(r.peers[who[i]], piece) { continue }
+                if best is .None || (best is .Some(b) && all[i].takes(block) < all[b].takes(block)) { best = .Some(i) }
+            }
+            // Nobody who has it can be asked for more now. Others may have the next piece.
+            let .Some(b) = best else { break }
+            ask_block(mut r, tidx, who[b], islot, bu, now_ns)
+            all[b].owes += block
+        }
+    }
 }
 
 /// Try to request up to `budget` unrequested blocks of `piece` from peer `slot`.
@@ -939,6 +1039,7 @@ priv fn request_blocks_from_piece(
     let piece_len = r.torrents[tidx].in_flight[islot].piece_len
     let nblocks = r.torrents[tidx].in_flight[islot].num_blocks
     let issued: u64 = 0u64
+    let me = sender_of(r.peers[slot], now_ns)
 
     // First pass: start from `next_block` cursor (O(1) amortized!) for unrequested blocks (state == 0)
     let start_b = r.torrents[tidx].in_flight[islot].next_block
@@ -951,6 +1052,9 @@ priv fn request_blocks_from_piece(
             let blen = if rem < torr.metainfo.BLOCK_LEN { rem } else { torr.metainfo.BLOCK_LEN }
             r.torrents[tidx].in_flight[islot].block_state[bu] = 1u8
             r.torrents[tidx].in_flight[islot].asked_ns[bu] = now_ns
+            r.torrents[tidx].in_flight[islot].asked_of[bu] = slot
+            r.torrents[tidx].in_flight[islot].due_ns[bu] = now_ns + due_in(me, issued)
+            r.torrents[tidx].in_flight[islot].eta_ns[bu] = now_ns + me.takes((issued + 1u64) * torr.metainfo.BLOCK_LEN.to_u64())
             r.torrents[tidx].in_flight[islot].asks[bu] = 1u8
             torr.wire.write_request(mut r.peers[slot].outbox, piece, begin, blen)
             r.peers[slot].in_flight_reqs.push(InFlightReq { piece, begin, len: blen, sent_ns: now_ns })
@@ -974,6 +1078,9 @@ priv fn request_blocks_from_piece(
                 let blen = if rem < torr.metainfo.BLOCK_LEN { rem } else { torr.metainfo.BLOCK_LEN }
                 r.torrents[tidx].in_flight[islot].block_state[bu] = 1u8
                 r.torrents[tidx].in_flight[islot].asked_ns[bu] = now_ns
+                r.torrents[tidx].in_flight[islot].asked_of[bu] = slot
+                r.torrents[tidx].in_flight[islot].due_ns[bu] = now_ns + due_in(me, issued)
+                r.torrents[tidx].in_flight[islot].eta_ns[bu] = now_ns + me.takes((issued + 1u64) * torr.metainfo.BLOCK_LEN.to_u64())
                 r.torrents[tidx].in_flight[islot].asks[bu] = 1u8
                 torr.wire.write_request(mut r.peers[slot].outbox, piece, begin, blen)
                 r.peers[slot].in_flight_reqs.push(InFlightReq { piece, begin, len: blen, sent_ns: now_ns })
@@ -990,13 +1097,23 @@ priv fn request_blocks_from_piece(
             let bu = lb.to_u64()
             if r.torrents[tidx].in_flight[islot].block_state[bu] != 1u8 { continue }
             let asks = r.torrents[tidx].in_flight[islot].asks[bu]
-            let patience = LATE_NS << std.num.min(std.num.max(asks, 1u8) - 1u8, 4u8).to_u64()
-            if sat_sub(now_ns, r.torrents[tidx].in_flight[islot].asked_ns[bu]) < patience { continue }
+            let due = r.torrents[tidx].in_flight[islot].due_ns[bu]
+            // Only who has sent something is better than who has not.
+            let whom = r.torrents[tidx].in_flight[islot].asked_of[bu]
+            let silent = r.peers[slot].bytes_recv > 0u64 && whom < r.peers.len() && r.peers[whom].bytes_recv == 0u64
+            let since = sat_sub(now_ns, r.torrents[tidx].in_flight[islot].asked_ns[bu])
+            let late = now_ns >= due + (asks.to_u64() - std.num.min(asks.to_u64(), 1u64)) * 100_000_000u64 || silent && asks <= 1u8 && since >= SILENT_LATE_NS
+            // Nobody has to be late for somebody else to bring it clearly sooner, as when a fast one is through and a slow one has the last block.
+            let sooner = asks <= 2u8 && r.peers[slot].est_bps > 0u64 && now_ns + me.takes((issued + 1u64) * torr.metainfo.BLOCK_LEN.to_u64()) + SOONER_NS < r.torrents[tidx].in_flight[islot].eta_ns[bu]
+            if !late && !sooner { continue }
             let begin = lb * torr.metainfo.BLOCK_LEN
             if peer_has_in_flight(r.peers[slot], piece, begin) { continue }
             let rem = piece_len - begin
             let blen = if rem < torr.metainfo.BLOCK_LEN { rem } else { torr.metainfo.BLOCK_LEN }
             r.torrents[tidx].in_flight[islot].asked_ns[bu] = now_ns
+            r.torrents[tidx].in_flight[islot].asked_of[bu] = slot
+            r.torrents[tidx].in_flight[islot].due_ns[bu] = now_ns + due_in(me, issued)
+            r.torrents[tidx].in_flight[islot].eta_ns[bu] = now_ns + me.takes((issued + 1u64) * torr.metainfo.BLOCK_LEN.to_u64())
             r.torrents[tidx].in_flight[islot].asks[bu] = std.num.min(asks, 254u8) + 1u8
             torr.wire.write_request(mut r.peers[slot].outbox, piece, begin, blen)
             r.peers[slot].in_flight_reqs.push(InFlightReq { piece, begin, len: blen, sent_ns: now_ns })
@@ -1029,6 +1146,25 @@ priv fn request_blocks_from_piece(
     issued
 }
 
+/// Everybody who sends for torrent `tidx` now.
+priv fn senders(r: Reactor, tidx: u64, now_ns: u64) -> Vec<Sender> { [sender_of(p, now_ns) for p in r.peers if p.alive && p.torrent_idx == tidx && p.handshake_done && !p.peer_choking] }
+
+/// How many blocks of the urgent pieces that peer `slot` has nobody was asked for yet.
+priv fn urgent_unasked(r: Reactor, tidx: u64, slot: u64) -> u64 {
+    let n: u64 = 0u64
+    for piece in r.torrents[tidx].urgent_pieces {
+        let pu = piece.to_u64()
+        if pu >= r.torrents[tidx].have_pieces.len() || r.torrents[tidx].have_pieces[pu] || !peer_has_piece(r.peers[slot], piece) { continue }
+        let i = r.torrents[tidx].in_flight_slot[pu]
+        if i < 0i32 {
+            n += match r.torrents[tidx].meta { .Some(m) => m.piece_blocks(piece).to_u64(), .None => 0u64 }
+        } else if !r.torrents[tidx].in_flight[i.to_u64()].verifying {
+            for b in r.torrents[tidx].in_flight[i.to_u64()].block_state { if b == 0u8 { n += 1u64 } }
+        }
+    }
+    n
+}
+
 /// Fill peer `slot`'s request pipeline up to `effective_window`.
 priv fn fill_peer_requests(mut r: Reactor, tidx: u64, slot: u64, now_ns: u64) {
     if !r.peers[slot].alive || !r.peers[slot].handshake_done || r.peers[slot].peer_choking {
@@ -1053,17 +1189,24 @@ priv fn fill_peer_requests(mut r: Reactor, tidx: u64, slot: u64, now_ns: u64) {
 
     // Tier 0: Urgent HTTP streaming reader pieces (always striped + hedged!)
     let ucount = r.torrents[tidx].urgent_pieces.len()
+    // What nobody was asked for yet is shared out so that all of it is here as soon as can be: see `share.blood`.
+    let left = urgent_unasked(r, tidx, slot)
+    let block = torr.metainfo.BLOCK_LEN.to_u64()
+    let room = if left == 0u64 { budget } else { sender_of(r.peers[slot], now_ns).share(senders(r, tidx, now_ns), left * block, block) / block }
+    let helps = room > 0u64
     for i in 0u64..ucount {
         if budget == 0u64 {
             return
         }
         let up = r.torrents[tidx].urgent_pieces[i]
         if up < num_pieces {
-            let used = request_blocks_from_piece(mut r, tidx, slot, up, true, true, budget, now_ns)
+            let used = request_blocks_from_piece(mut r, tidx, slot, up, true, true, std.num.min(budget, room), now_ns)
             budget -= used
+            room -= used
         }
     }
-    if budget == 0u64 {
+    // Whoever helps with that and has their share is asked for nothing else while some of it is left: it may be theirs in a moment.
+    if budget == 0u64 || helps && left > 0u64 && urgent_unasked(r, tidx, slot) > 0u64 {
         return
     }
 
@@ -1194,15 +1337,20 @@ priv fn fill_peer_requests(mut r: Reactor, tidx: u64, slot: u64, now_ns: u64) {
 }
 
 /// Takes back what was requested of peer `s` with BitTorrent `Cancel`, all of it or all but what is urgent.
-priv fn take_back(mut r: Reactor, tidx: u64, s: u64, keep_urgent: bool) {
+priv fn take_back(mut r: Reactor, tidx: u64, s: u64, keep: [u32]) {
     let kept: Vec<InFlightReq> = Vec.with_capacity(peer_in_flight_len(r.peers[s]))
+    let now_ns = std.perf.now_ns()
+    // Somebody who is asked and told to forget it again and again does not send all of that.
+    let still = sat_sub(sender_of(r.peers[s], now_ns).owes, peer_in_flight_len(r.peers[s]) * torr.metainfo.BLOCK_LEN.to_u64())
+    let owed: u64 = 0u64
     for i in r.peers[s].req_head..r.peers[s].in_flight_reqs.len() {
         let rq = r.peers[s].in_flight_reqs[i]
-        let is_urgent = keep_urgent && r.torrents[tidx].urgent_pieces.contains(rq.piece)
-        if is_urgent {
+        if keep.any({ k => k == rq.piece }) {
             kept.push(rq)
         } else {
             torr.wire.write_cancel(mut r.peers[s].outbox, rq.piece, rq.begin, rq.len)
+            // The question may not even have got there yet.
+            if sat_sub(now_ns, rq.sent_ns) >= sender_of(r.peers[s], now_ns).away { owed += rq.len.to_u64() }
             let pu = rq.piece.to_u64()
             if pu < r.torrents[tidx].in_flight_slot.len() {
                 let islot = r.torrents[tidx].in_flight_slot[pu]
@@ -1225,10 +1373,15 @@ priv fn take_back(mut r: Reactor, tidx: u64, s: u64, keep_urgent: bool) {
     r.peers[s].in_flight_reqs = move kept
     r.peers[s].req_head = 0u64
     r.peers[s].owned_piece = -1i32
+    r.peers[s].owed = std.num.max(owed, still)
+    r.peers[s].owed_ns = now_ns
 }
 
 /// Preempt non-urgent in-flight requests on all peers of torrent `tidx` with BitTorrent `Cancel`.
-priv fn preempt_for_urgent(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64, now_ns: u64) needs { std.sys.Poll, std.sys.Net } {
+///
+/// What was urgent `before` stays with whom it was asked of. What has only just become so is shared out anew: it was asked for when there was
+/// time, perhaps of somebody with a long way or a long queue, and would come last of all.
+priv fn preempt_for_urgent(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64, before: [u32], now_ns: u64) needs { std.sys.Poll, std.sys.Net } {
     if tidx >= r.torrents.len() || !r.torrents[tidx].alive || r.torrents[tidx].urgent_pieces.is_empty() {
         return
     }
@@ -1236,7 +1389,13 @@ priv fn preempt_for_urgent(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64, 
         if !r.peers[s].alive || r.peers[s].torrent_idx != tidx || !r.peers[s].handshake_done {
             continue
         }
-        take_back(mut r, tidx, s, true)
+        take_back(mut r, tidx, s, before)
+    }
+    share_out(mut r, tidx, now_ns)
+    for s in 0u64..r.peers.len() {
+        if !r.peers[s].alive || r.peers[s].torrent_idx != tidx || !r.peers[s].handshake_done {
+            continue
+        }
         fill_peer_requests(mut r, tidx, s, now_ns)
         if !flush_peer_outbox(mut poll, s, mut r.peers[s]) {
             close_peer(mut r, mut poll, s)
@@ -1246,8 +1405,27 @@ priv fn preempt_for_urgent(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64, 
 
 /// How long after the last bytes a torrent still counts as one that somebody sends for.
 priv const FED_NS: u64 = 2_000_000_000u64
+/// Nothing else is fetched for this long at most.
+priv const HURRY_MOST_NS: u64 = 2_500_000_000u64
 /// How often it is looked at who may use the line, while a torrent leads.
 priv const LINE_EVERY_NS: u64 = 20_000_000u64
+
+/// How often it is looked at how fast everything comes in together.
+priv const ALL_EVERY_NS: u64 = 200_000_000u64
+
+/// When all of it together does not get faster any more, the line is full, or everybody sends what they can. Then nobody has anything left to
+/// show, and to ask them for more would only make the queue on the line longer. See `Pace`.
+priv fn look_at_all(mut r: Reactor, now_ns: u64) {
+    let gone = sat_sub(now_ns, r.all_ns)
+    if gone < ALL_EVERY_NS { return }
+    let bytes: u64 = 0u64
+    for t in r.torrents { bytes += t.downloaded_raw_bytes }
+    // Between two films there is nothing to see.
+    if r.all_ns > 0u64 && gone < ALL_EVERY_NS * 4u64 && bytes > r.all_bytes { r.all_pace.saw((bytes - r.all_bytes) * 1_000_000u64 / (gone / 1000u64)) }
+    r.all_bytes = bytes
+    r.all_ns = now_ns
+    if r.all_pace.settled { for p in mut r.peers { if p.alive && p.pace.bps > 0u64 { p.pace.settled = true } } }
+}
 
 /// Has the torrents that are in the way of the first one make room, and lets them go on when there is room again: see `line.blood`.
 priv fn share_line(mut r: Reactor, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Poll, std.sys.Net } {
@@ -1255,21 +1433,24 @@ priv fn share_line(mut r: Reactor, mut poll: std.sys.Poller, now_ns: u64) needs 
         return
     }
     r.line_ns = now_ns
-    let wants: Vec<Want> = [Want { leads: t.leads && t.alive, waits: t.alive && !t.paused && !t.finished && !(t.urgent_pieces.is_empty() && t.waited_pieces.is_empty()), lacks: t.alive && !t.paused && !t.finished } for t in r.torrents]
+    let wants: Vec<Want> = [Want { leads: t.leads && t.alive, hurries: t.leads && t.hurries && t.alive, waits: t.alive && !t.paused && !t.finished && !(t.urgent_pieces.is_empty() && t.waited_pieces.is_empty()), lacks: t.alive && !t.paused && !t.finished } for t in r.torrents]
     for p in r.peers {
         if p.alive && p.handshake_done && !p.peer_choking && sat_sub(now_ns, p.last_recv_ns) < FED_NS && p.torrent_idx < wants.len() { wants[p.torrent_idx].fed = true }
     }
     let first = first_in_line(wants)
     // Only when there is one that has to make room.
     let others = match first { .Some(f) => [i != f && r.torrents[i].alive && !r.torrents[i].paused && wants[f].holds_back(wants[i]) for i in 0u64..wants.len()], .None => [false for _ in wants] }
-    let holds = r.line.holds(if others.any({ o => o }) && first is .Some(f) { .Some((f, r.torrents[f].downloaded_raw_bytes)) } else { .None }, now_ns)
+    // Whether there is room for others is no question while somebody waits for a picture. But when it does not come soon, perhaps because few have
+    // it, another one may be there first after all.
+    let hurry = first is .Some(f) && wants[f].hurries && sat_sub(now_ns, r.torrents[f].hurried_ns) < HURRY_MOST_NS
+    let holds = r.line.holds(if others.any({ o => o }) && first is .Some(f) { .Some((f, r.torrents[f].downloaded_raw_bytes)) } else { .None }, now_ns) || hurry
     for t in 0u64..others.len() {
         let held = holds && others[t]
         if held == r.torrents[t].held { continue }
         r.torrents[t].held = held
         for s in 0u64..r.peers.len() {
             if !r.peers[s].alive || r.peers[s].torrent_idx != t || !r.peers[s].handshake_done { continue }
-            if held { take_back(mut r, t, s, false) } else { fill_peer_requests(mut r, t, s, now_ns) }
+            if held { take_back(mut r, t, s, []) } else { fill_peer_requests(mut r, t, s, now_ns) }
             if !flush_peer_outbox(mut poll, s, mut r.peers[s]) { close_peer(mut r, mut poll, s) }
         }
     }
@@ -1664,6 +1845,9 @@ priv fn process_peer_inbox(
             }
         }
         r.peers[slot].handshake_done = true
+        // Nothing stands in a queue yet, so this tells best how far away they are.
+        let greeted = r.peers[slot].greeted_ns
+        if greeted > 0u64 { r.peers[slot].way.took(std.num.max(sat_sub(std.perf.now_ns(), greeted), 1u64), std.perf.now_ns()) }
         r.peers[slot].supports_ext = hs.supports_ext
         r.peers[slot].supports_fast = hs.supports_fast
         pos += torr.wire.HANDSHAKE_LEN
@@ -1740,17 +1924,21 @@ priv fn process_peer_inbox(
             let wdt = sat_sub(now_ns, r.peers[slot].win_start_ns)
             if wdt >= 150_000_000u64 {
                 let sample = r.peers[slot].win_bytes * 1_000_000_000u64 / wdt
-                if r.peers[slot].est_bps == 0u64 {
-                    r.peers[slot].est_bps = sample
-                } else {
-                    r.peers[slot].est_bps = (r.peers[slot].est_bps * 3u64 + sample) / 4u64
-                }
+                r.peers[slot].pace.saw(sample)
+                r.peers[slot].est_bps = r.peers[slot].pace.bps
                 r.peers[slot].win_bytes = 0u64
                 r.peers[slot].win_start_ns = now_ns
             }
 
             // True O(1) FIFO pop from peer's in_flight_reqs!
-            peer_pop_in_flight(mut r.peers[slot], piece_idx, begin)
+            match peer_pop_in_flight(mut r.peers[slot], piece_idx, begin) {
+                .Some(sent) => {
+                    // Shortly after something was cancelled, it can be the answer to an earlier question that is asked once more.
+                    let quiet = sat_sub(now_ns, r.peers[slot].owed_ns) > 1_000_000_000u64
+                    if quiet { r.peers[slot].way.took(std.num.max(sat_sub(now_ns, sent), 1u64), now_ns) }
+                },
+                .None => r.peers[slot].owed = sat_sub(r.peers[slot].owed, block_len),
+            }
 
             // Copy directly into in-flight piece buffer
             let pu = piece_idx.to_u64()
@@ -1864,7 +2052,7 @@ priv fn process_peer_inbox(
             if payload_len == 12u64 {
                 let piece_idx = torr.sys.read_u32_be(r.peers[slot].inbox, payload_start)
                 let begin = torr.sys.read_u32_be(r.peers[slot].inbox, payload_start + 4u64)
-                peer_pop_in_flight(mut r.peers[slot], piece_idx, begin)
+                let _ = peer_pop_in_flight(mut r.peers[slot], piece_idx, begin)
                 let pu = piece_idx.to_u64()
                 if pu < r.torrents[tidx].in_flight_slot.len() {
                     let islot = r.torrents[tidx].in_flight_slot[pu]
@@ -2905,9 +3093,14 @@ priv fn handle_cmd(
                     let waited = r.torrents[tidx].waited_pieces[i]
                     if !r.torrents[tidx].have_pieces[waited.to_u64()] && !ups.contains(waited) { ups.push(waited) }
                 }
+                // A player asks for a long stretch first, and a moment later for the piece that it cannot do without. When another piece comes
+                // first now, all of them are shared out anew, or that one would come after everything that was asked for before.
+                let was_first = if r.torrents[tidx].urgent_pieces.is_empty() { std.u32.MAX } else { r.torrents[tidx].urgent_pieces[0] }
+                let same = !ups.is_empty() && ups[0] == was_first
+                let before: Vec<u32> = if same { r.torrents[tidx].urgent_pieces.clone() } else { [] }
                 r.torrents[tidx].urgent_pieces = move ups
-                if added_new {
-                    preempt_for_urgent(mut r, mut poll, tidx, now_ns)
+                if added_new || !same && !r.torrents[tidx].urgent_pieces.is_empty() {
+                    preempt_for_urgent(mut r, mut poll, tidx, before, now_ns)
                 }
             }
         },
@@ -2935,8 +3128,14 @@ priv fn handle_cmd(
                 publish_snapshot(mut r, shared, now_ns)
             }
         },
-        .Lead { info_hash, leads } => {
-            if find_torrent_by_hash(r, info_hash) is .Some(tidx) { r.torrents[tidx].leads = leads }
+        .Lead { info_hash, leads, hurries } => {
+            if find_torrent_by_hash(r, info_hash) is .Some(tidx) {
+                r.torrents[tidx].leads = leads
+                r.torrents[tidx].hurries = hurries
+                r.torrents[tidx].hurried_ns = now_ns
+                // At once, and not with the next look at the line.
+                r.line_ns = 0u64
+            }
         },
         .Leave { info_hash, id } => {
             // The others go on waiting.
@@ -3146,6 +3345,7 @@ pub fn run_reactor_loop(
             break
         }
 
+        look_at_all(mut r, now_ns)
         share_line(mut r, mut poll, now_ns)
 
         // Publish periodic telemetry snapshot (skip heavy snapshot cloning during bench-worker)
@@ -3258,6 +3458,7 @@ pub fn run_reactor_loop(
                     }
                     r.peers[slot].connecting = false
                     r.peers[slot].last_recv_ns = ev_now
+                    r.peers[slot].greeted_ns = ev_now
                     if !flush_peer_outbox(mut poll, slot, mut r.peers[slot]) {
                         close_peer(mut r, mut poll, slot)
                         continue

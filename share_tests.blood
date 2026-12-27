@@ -1,0 +1,86 @@
+/// People near and far, fast and slow, who are asked for one piece together.
+namespace torr.engine
+
+priv const BLOCK: u64 = 16_384u64
+
+/// How long until all of `bytes` are here when everybody brings the share that they are given, one after the other, and whether all was given.
+priv fn all_here(all: [Sender], bytes: u64) -> (u64, u64) {
+    let now: Vec<Sender> = all.to_vec()
+    let (left, last): (u64, u64) = (bytes, 0u64)
+    for i in 0u64..now.len() {
+        let mine = std.num.min(now[i].share(now, left, BLOCK), left)
+        if mine == 0u64 { continue }
+        last = std.num.max(last, now[i].takes(mine))
+        now[i].owes += mine
+        left -= mine
+    }
+    (last, left)
+}
+
+test "a piece that many have comes from those who can bring it soonest, and nobody slow holds it up" {
+    let fast = Sender { away: 40u64 * MS, bps: 4_000_000u64 }
+    let slow = Sender { away: 300u64 * MS, bps: 60_000u64 }
+    let (took, left) = all_here([slow, fast, slow, fast, slow], 1_048_576u64)
+    // Two fast ones bring a megabyte in 40 and 131 ms.
+    assert left < BLOCK * 3u64 && took < 220u64 * MS
+    assert slow.share([slow, fast, slow, fast, slow], 1_048_576u64, BLOCK) == 0u64
+}
+
+test "somebody who still has a lot to send gets less, and nothing when the others are through before that" {
+    let free = Sender { away: 50u64 * MS, bps: 2_000_000u64 }
+    let busy = Sender { owes: 500_000u64, ..free }
+    assert busy.share([free, busy], 262_144u64, BLOCK) == 0u64
+    let (one, other) = (free.share([free, busy], 4_194_304u64, BLOCK), busy.share([free, busy], 4_194_304u64, BLOCK))
+    assert one > other && other > 1_000_000u64 && one + other >= 4_194_304u64
+}
+
+test "when all are slow, each still gets something to do" {
+    let far = Sender { away: 200u64 * MS, bps: 50_000u64 }
+    let (took, left) = all_here([far, far, far, far], 524_288u64)
+    assert left < BLOCK * 2u64 && took > 2000u64 * MS && took < 4500u64 * MS
+    assert far.share([far], 524_288u64, BLOCK) >= 524_288u64 - BLOCK
+}
+
+test "nothing goes wrong with nobody, nothing to do, and numbers that make no sense" {
+    assert soonest([], 1u64) >= 59_000u64 * MS
+    let nobody = Sender { away: 0u64, bps: 0u64 }
+    assert nobody.share([nobody], 1_000_000u64, BLOCK) == 0u64 && nobody.brings(std.u64.MAX) == 0u64 && nobody.queue() == 0u64
+    let wild = Sender { away: std.u64.MAX, bps: 1u64, owes: 1u64 }
+    assert wild.brings(5000u64 * MS) == 0u64
+    assert Sender { away: 100u64 * MS, bps: 1_000_000u64 }.share([], 0u64, BLOCK) == 0u64
+}
+
+test "the queue of somebody is as long as their way there and back needs, and short for who is slow" {
+    assert Sender { away: 100u64 * MS, bps: 4_000_000u64 }.queue() == 700_000u64
+    assert Sender { away: 100u64 * MS, bps: 60_000u64 }.queue() < BLOCK * 2u64
+}
+
+test "a block is late after half as long again as it should take, and later the more is asked for before it" {
+    let near = Sender { away: 40u64 * MS, bps: 4_000_000u64 }
+    assert due_in(near, 0u64) == 106u64 * MS && due_in(near, 200u64) > 1000u64 * MS
+    assert due_in(Sender { away: 200u64 * MS, bps: 60_000u64 }, 0u64) > 700u64 * MS && due_in(Sender { away: 0u64, bps: 0u64 }, 5u64) == 3000u64 * MS
+}
+
+test "a full line does not make somebody look farther and farther away" {
+    let w = Way {}
+    w.took(40u64 * MS, 1u64)
+    // For three minutes every answer waits in a queue for a second.
+    for i in 1u64..1800u64 { w.took(1000u64 * MS, i * 100u64 * MS) }
+    assert w.shortest >= 40u64 * MS && w.shortest < 160u64 * MS
+    // The queue is gone, and the first answer shows it.
+    w.took(42u64 * MS, 400_000u64 * MS)
+    assert w.shortest == 42u64 * MS
+}
+
+test "somebody who gets faster and faster is asked for more, until they do not any more" {
+    let p = Pace {}
+    for i in 0u64..6u64 { p.saw(100_000u64 << i) }
+    assert !p.settled && p.bps > 2_000_000u64
+    let rising = Sender { away: 100u64 * MS, bps: p.bps, settled: p.settled }
+    for _ in 0u64..4u64 { p.saw(3_300_000u64) }
+    let even = Sender { away: 100u64 * MS, bps: p.bps, settled: p.settled }
+    assert p.settled && rising.queue() / 100_000u64 * even.bps > even.queue() / 100_000u64 * rising.bps * 13u64 / 10u64
+    // One slow moment says little from then on.
+    p.saw(1_000_000u64)
+    assert p.bps > 2_500_000u64
+}

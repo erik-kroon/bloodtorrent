@@ -10,6 +10,8 @@ pub struct Want {
     pub leads: bool = false
     /// A reader waits for a piece of it.
     pub waits: bool = false
+    /// Somebody waits for a picture of it. Until that is there, nothing else is fetched, whether there is room for it or not.
+    pub hurries: bool = false
     /// Not all of it is here.
     pub lacks: bool = false
     /// Somebody sends for it. A torrent that nobody sends for holds back no other.
@@ -33,20 +35,30 @@ pub fn Want.holds_back(first: Want, other: Want) -> bool { !other.waits || first
 
 /// Two torrents get into each other's way only when the line is what is short, and not the people who send. Nobody can see that from
 /// here, so it is tried: for a while the first has the line to itself, then both fetch, and when the first is as fast as before,
-/// there is room for both. What comes out is true of the line, whichever of the two is first, so it is kept for a while.
+/// there is room for both. The answer is one for this torrent, since another may want more of the line. It is kept for a while, and taken back
+/// as soon as the first gets less than it did by itself.
 @derive(Copy, Eq, Show)
 pub enum Turn { Open, Alone, Trial }
 
+/// What was found out about one torrent: the most bytes a second that came while it had the line to itself, whether there was room for another
+/// beside it, and until when that counts.
+@derive(Copy)
+priv struct Known { who: u64, alone: u64 = 0, room: bool = false, until: u64 = 0 }
+
 pub struct Line {
     pub turn: Turn = .Open
-    priv first: u64 = 0
+    priv first: Option<u64> = .None
     priv since: u64 = 0
-    /// What the first had received when this turn began, and how many bytes a second came while it had the line to itself.
+    /// What the first had received a moment ago and when that was, and the most bytes a second that came in any moment of this turn. A
+    /// download begins slowly, so the average of a turn would say how it began, and not what the line can do.
     priv had: u64 = 0
-    priv alone: u64 = 0
-    /// Whether there is room for both, as the last trial found, and until when that counts.
-    priv room: bool = false
-    priv known_until: u64 = 0
+    priv had_at: u64 = 0
+    priv best: u64 = 0
+    /// The same for the last moment alone. The other one also begins slowly, so only the end of a trial says how it is with both.
+    priv last: u64 = 0
+    /// So many moments in a row the first got much less than by itself, although there was said to be room.
+    priv less: u64 = 0
+    priv known: Vec<Known> = []
 }
 
 /// A line that nobody has to make room on yet.
@@ -55,33 +67,68 @@ pub fn Line.new() -> Line { Line {} }
 /// Long enough to see how fast the first is by itself, and for a few seconds of a light release on most lines.
 priv const ALONE_NS: u64 = 3_000_000_000
 priv const TRIAL_NS: u64 = 1_500_000_000
+priv const MOMENT_NS: u64 = 500_000_000
 /// How long the answer counts. People come and go, and a line is not always the same.
 priv const KNOWN_NS: u64 = 30_000_000_000
 
 /// Whether the others are held back now. `first` is the torrent that they make room for, and how many bytes it received so far. None
 /// when nothing has to be held back.
 pub fn Line.holds(mut l: Line, first: Option<(u64, u64)>, now: u64) -> bool {
-    let .Some((who, bytes)) = first else { l.turn = .Open; return false }
-    if now < l.known_until { l.turn = .Open; return !l.room }
-    if l.turn == .Open || l.first != who {
-        l.first = who
-        l.begin(.Alone, bytes, now)
-        return true
+    let .Some((who, bytes)) = first else { l.turn = .Open; l.first = .None; return false }
+    let k = l.about(who)
+    if l.first != .Some(who) {
+        l.first = .Some(who)
+        l.less = 0
+        l.begin(if now < l.known[k].until { .Open } else { .Alone }, bytes, now)
+    }
+    let moment = now.saturating_sub(l.had_at)
+    let rate: Option<u64> = if moment >= MOMENT_NS { .Some(bytes.saturating_sub(l.had).saturating_mul(1_000_000_000) / moment) } else { .None }
+    if rate is .Some(r) {
+        l.best = std.num.max(l.best, r)
+        l.last = r
+        l.had = bytes
+        l.had_at = now
     }
     let took = now.saturating_sub(l.since)
-    let rate = bytes.saturating_sub(l.had).saturating_mul(1_000_000_000) / std.num.max(took, 1)
-    if l.turn == .Alone && took >= ALONE_NS { l.alone = rate; l.begin(.Trial, bytes, now) } else if l.turn == .Trial && took >= TRIAL_NS {
-        // A quarter less is what a swarm does by itself from one second to the next.
-        l.room = rate >= l.alone / 4 * 3
-        l.known_until = now + KNOWN_NS
-        l.turn = .Open
-        return !l.room
+    match l.turn {
+        .Open => {
+            if now >= l.known[k].until { l.begin(.Alone, bytes, now); return true }
+            if !l.known[k].room { return true }
+            if rate is .Some(r) { l.less = if is_less(r, l.known[k].alone) { l.less + 1 } else { 0 } }
+            // One moment is nothing: people pause.
+            if l.less >= 2 { l.less = 0; l.known[k].room = false }
+            !l.known[k].room
+        }
+        .Alone => {
+            l.known[k].alone = std.num.max(l.best, if now < l.known[k].until + KNOWN_NS { l.known[k].alone } else { 0 })
+            if took >= ALONE_NS { l.begin(.Trial, bytes, now); return false }
+            true
+        }
+        .Trial => {
+            if took < TRIAL_NS { return false }
+            l.known[k].room = !is_less(l.last, l.known[k].alone)
+            l.known[k].until = now + KNOWN_NS
+            l.begin(.Open, bytes, now)
+            !l.known[k].room
+        }
     }
-    l.turn == .Alone
+}
+
+/// A quarter less is what a swarm does by itself from one second to the next. More than that is another one in the way.
+priv fn is_less(rate: u64, alone: u64) -> bool { rate < alone / 4 * 3 }
+
+/// Where in `known` torrent `who` is.
+priv fn Line.about(mut l: Line, who: u64) -> u64 {
+    if l.known.find_index({ k => k.who == who }) is .Some(i) { return i }
+    l.known.push(Known { who })
+    l.known.len() - 1
 }
 
 priv fn Line.begin(mut l: Line, turn: Turn, bytes: u64, now: u64) {
     l.turn = turn
     l.had = bytes
+    l.had_at = now
+    l.best = 0
+    l.last = 0
     l.since = now
 }
