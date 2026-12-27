@@ -1,0 +1,136 @@
+/// Which televisions are in the network, as they say themselves over multicast DNS. On Linux nobody else is asked for that, since not every
+/// desktop has somebody who knows. What comes is what strangers in the network wrote: it is read here, and a test has damaged bytes.
+namespace torr.mdns
+
+priv const SERVICE: str = "_googlecast._tcp.local"
+
+priv const ADDRESS: u32 = 1
+priv const POINTER: u32 = 12
+priv const WORDS: u32 = 16
+priv const PLACE: u32 = 33
+
+/// More are in no home, and more records than this in no honest answer.
+priv const MOST_DEVICES: u64 = 32
+priv const MOST_RECORDS: u64 = 256
+
+/// A television, in the words that the daemon says it in.
+@derive(Eq, Show, std.Json)
+pub struct Device { pub id: str = "", pub name: str = "", pub model: str = "", pub ip: str = "", pub port: u32 = 0, pub status: str = "", pub busy: bool = false }
+
+@derive(std.Json) priv struct All { devices: Vec<Device> = [] }
+
+/// "Who is a Chromecast here?"
+pub fn question() -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    for label in SERVICE.split(".") {
+        out.push(label.len().to_u8())
+        out.push_bytes(std.bytes.of_str(label))
+    }
+    out.push_bytes([0, 0, 12, 0, 1])
+    out
+}
+
+priv fn two(b: [u8], at: u64) -> u32 { b[at].to_u32() << 8 | b[at + 1].to_u32() }
+
+/// The name at `at`, and what comes after it. A name can go on somewhere before, and nobody follows that in a circle.
+priv fn name_at(b: [u8], at: u64) -> Option<(str, u64)> {
+    let (labels, from, after, jumps): (Vec<str>, u64, u64, u64) = ([], at, 0, 0)
+    loop {
+        if from >= b.len() { return .None }
+        let n = b[from].to_u64()
+        if n == 0 { return .Some((std.text.join(labels, "."), if after == 0 { from + 1 } else { after })) }
+        if n >= 192 {
+            if from + 1 >= b.len() || jumps == 16 { return .None }
+            if after == 0 { after = from + 2 }
+            from = (n - 192) * 256 + b[from + 1].to_u64()
+            jumps += 1
+            continue
+        }
+        if n > 63 || from + 1 + n > b.len() || labels.len() == 32 { return .None }
+        labels.push(std.text.from_utf8_lossy(b[from + 1..from + 1 + n]))
+        from += 1 + n
+    }
+}
+
+/// What the answers say of the names that they speak of.
+priv struct Heard {
+    /// Of a television: its name in the network, its port, the name of its computer, and where the answer came from.
+    places: Vec<(str, u32, str, str)> = []
+    words: Vec<(str, Vec<(str, str)>)> = []
+    addresses: Vec<(str, str)> = []
+}
+
+priv fn dotted(b: [u8]) -> str { "${b[0]}.${b[1]}.${b[2]}.${b[3]}" }
+
+/// The words of a television about itself: "fn=Living room".
+priv fn words_in(b: [u8]) -> Vec<(str, str)> {
+    let (out, at): (Vec<(str, str)>, u64) = ([], 0)
+    while at < b.len() {
+        let end = std.num.min(at + 1 + b[at].to_u64(), b.len())
+        let word = std.text.from_utf8_lossy(b[at + 1..end])
+        if (try word.find("=")) is .Ok(i) { out.push((std.text.lower(word[..i].clone()), word[i + 1..].clone())) }
+        at = end
+    }
+    out
+}
+
+/// Reads one answer, which came from `sender`. What is damaged ends it, and what was read before that counts.
+priv fn Heard.read(mut h: Heard, b: [u8], sender: str) {
+    // A question is none, and ours comes back to us too.
+    if b.len() < 12 || b[2] < 128 { return }
+    let at: u64 = 12
+    for _ in 0..two(b, 4) {
+        let .Some((_, after)) = name_at(b, at) else { return }
+        at = after + 4
+    }
+    let count = std.num.min((two(b, 6) + two(b, 8) + two(b, 10)).to_u64(), MOST_RECORDS)
+    for _ in 0..count {
+        let .Some((name, after)) = name_at(b, at) else { return }
+        if after + 10 > b.len() { return }
+        let (kind, lives, long) = (two(b, after), two(b, after + 4) + two(b, after + 6), two(b, after + 8).to_u64())
+        let from = after + 10
+        if from + long > b.len() { return }
+        at = from + long
+        // One that lives for no time says goodbye.
+        if lives == 0 { continue }
+        let mine = std.text.lower(name)
+        match kind {
+            ADDRESS => if long == 4 { h.addresses.push((mine, dotted(b[from..from + 4]))) }
+            WORDS => if mine.ends_with(SERVICE) { h.words.push((mine, words_in(b[from..from + long]))) }
+            PLACE => if long > 6 && mine.ends_with(SERVICE) && name_at(b, from + 6) is .Some((host, _)) { h.places.push((name, two(b, from + 4), std.text.lower(host), sender.clone())) }
+            _ => {}
+        }
+    }
+}
+
+/// The televisions in `raw`: answers one after the other, each with two bytes for how long it is and four for who sent it.
+pub fn devices_in(raw: [u8]) -> Vec<Device> {
+    let (h, at) = (Heard {}, 0u64)
+    while at + 6 <= raw.len() {
+        let end = at + 6 + two(raw, at).to_u64()
+        if end > raw.len() { break }
+        h.read(raw[at + 6..end], dotted(raw[at + 2..at + 6]))
+        at = end
+    }
+    let out: Vec<Device> = []
+    for (name, port, host, sender) in h.places {
+        if port == 0 || out.len() == MOST_DEVICES { continue }
+        // One that does not say its address has it all the same: the answer came from there.
+        let ip = match h.addresses.find_index({ a => a.0 == host }) { .Some(i) => h.addresses[i].1.clone(), .None => sender.clone() }
+        if out.any({ d => d.ip == ip && d.port == port }) { continue }
+        let short = if name.len() > SERVICE.len() + 1 { name[..name.len() - SERVICE.len() - 1].clone() } else { name.clone() }
+        let d = Device { id: short.clone(), name: short, ip, port }
+        let mine = std.text.lower(name)
+        if h.words.find_index({ w => w.0 == mine }) is .Some(i) {
+            for (key, value) in h.words[i].1 {
+                if value.is_empty() { continue }
+                match key { "id" => d.id = value.clone(), "fn" => d.name = value.clone(), "md" => d.model = value.clone(), "rs" => d.status = value.clone(), "st" => d.busy = value.starts_with("1"), _ => {} }
+            }
+        }
+        out.push(d)
+    }
+    out
+}
+
+/// The same as the daemon says it.
+pub fn devices_json(raw: [u8]) -> str { std.json.encode(All { devices: devices_in(raw) }) }

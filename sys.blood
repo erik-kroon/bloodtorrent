@@ -40,6 +40,7 @@ pub shareable extern service OsExt {
     fn cast_local_ipv4_for(peer_ip: [u8], mut out_buf: [u8]) -> i32 = "cast_local_ipv4_for"
     fn cast_disk_free_bytes(path: [u8]) -> u64 = "cast_disk_free_bytes"
     fn cast_discover_json(mut out_buf: [u8], timeout_ms: i32) -> i32 = "cast_discover_json"
+    fn cast_ask_network(question: [u8], mut out_buf: [u8], timeout_ms: i32) -> i32 = "cast_ask_network"
     fn unix_listen(path: [u8]) -> i32 = "unix_listen"
     fn unix_accept_nb(lfd: i32) -> i32 = "unix_accept_nb"
     fn unix_connect(path: [u8]) -> i32 = "unix_connect"
@@ -62,8 +63,14 @@ pub fn unix_connect_path(path: str) -> i32 needs { OsExt } {
     OsExt.unix_connect(raw)
 }
 
-/// Passive mDNS discovery of Chromecast devices on LAN via macOS mDNSResponder (zero Cast traffic!).
+/// Passive mDNS discovery of Chromecast devices on LAN via macOS mDNSResponder (zero Cast traffic!). Linux has nobody who always knows
+/// them, so there the network is asked, which takes a little longer.
 pub fn discover_cast_devices_json(timeout_ms: i32) -> str needs { OsExt } {
+    if std.os.target() is .Linux {
+        let raw = std.bytes.Bytes.zeroed(65536u64)
+        let got = OsExt.cast_ask_network(torr.mdns.question(), mut raw.slice_mut(0u64, 65536u64), std.num.max(timeout_ms, 1200i32))
+        return torr.mdns.devices_json(raw.view_range(0u64, std.num.max(got, 0i32).to_u64()))
+    }
     let out = std.bytes.Bytes.zeroed(16384u64)
     let n = OsExt.cast_discover_json(mut out.slice_mut(0u64, 16384u64), timeout_ms)
     if n <= 0i32 {

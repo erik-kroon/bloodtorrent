@@ -1,0 +1,80 @@
+/// Televisions that say who they are, and others in the network that say nonsense.
+namespace torr.mdns
+
+priv fn name(n: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for l in n.split(".") { out.push(l.len().to_u8()); out.push_bytes(std.bytes.of_str(l)) }
+    out.push(0)
+    out
+}
+
+priv fn record(of: [u8], kind: u8, lives: u8, body: [u8]) -> Vec<u8> {
+    let out = of.to_vec()
+    out.push_bytes([0, kind, 0x80, 1, 0, 0, 0, lives, (body.len() / 256).to_u8(), (body.len() % 256).to_u8()])
+    out.push_bytes(body)
+    out
+}
+
+/// An answer as a Chromecast sends it, with its name written once and pointed at after that, as it came from 10.0.0.7.
+priv fn answer(lives: u8, words: [str]) -> Vec<u8> {
+    let b: Vec<u8> = [0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 3]
+    let mine: Vec<u8> = [4]
+    mine.push_bytes(b"TV-1")
+    // The service begins at the 12th byte.
+    mine.push_bytes([192, 12])
+    b.push_bytes(record(name("_googlecast._tcp.local"), 12, lives, mine))
+    let at = b.len() - 7
+    let me: [u8; 2] = [192, at.to_u8()]
+    let said: Vec<u8> = []
+    for w in words { said.push(w.len().to_u8()); said.push_bytes(std.bytes.of_str(w)) }
+    b.push_bytes(record(me, 16, lives, said))
+    let place: Vec<u8> = [0, 0, 0, 0, 0x1F, 0x49]
+    place.push_bytes(name("host-1.local"))
+    b.push_bytes(record(me, 33, lives, place))
+    b.push_bytes(record(name("host-1.local"), 1, lives, [10, 0, 0, 9]))
+    b
+}
+
+priv fn sent(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [(b.len() / 256).to_u8(), (b.len() % 256).to_u8(), 10, 0, 0, 7]
+    out.push_bytes(b)
+    out
+}
+
+test "a Chromecast says its name, what it is, where it is, and whether it plays" {
+    let all = devices_in(sent(answer(120, ["id=ab12", "fn=Living room", "md=Chromecast", "st=1", "rs=Radio"])))
+    assert all == [Device { id: "ab12", name: "Living room", model: "Chromecast", ip: "10.0.0.9", port: 8009, status: "Radio", busy: true }]
+    // The same one twice is one, and one that says goodbye is none.
+    let twice = sent(answer(120, ["fn=Den"]))
+    twice.push_bytes(sent(answer(120, ["fn=Den"])))
+    assert devices_in(twice).len() == 1 && devices_in(twice)[0].name == "Den" && devices_in(twice)[0].id == "TV-1"
+    assert devices_in(sent(answer(0, ["fn=Den"]))).is_empty()
+}
+
+test "a question is no television, and neither is ours that comes back" {
+    assert devices_in(sent(question())).is_empty() && question().len() == 40
+}
+
+test "damaged answers end nothing but themselves" {
+    let good = answer(120, ["id=ab12", "fn=Living room"])
+    // Cut anywhere, with a good one after it.
+    for n in 0..good.len() {
+        let raw = sent(good[..n])
+        raw.push_bytes(sent(good))
+        assert devices_in(raw).any({ d => d.name == "Living room" })
+    }
+    // Every byte changed, one at a time: it may say something else, but it ends.
+    for i in 0..good.len() { for v in [0u8, 63, 192, 255] {
+        let b = good.clone()
+        b[i] = v
+        assert devices_in(sent(b)).len() <= 1
+    } }
+    // A name that goes on at itself.
+    assert name_at([192, 0], 0) is .None && devices_in([255, 255, 1, 2, 3, 4, 5]).is_empty()
+}
+
+test "what a television says of itself cannot end the words that it is put in" {
+    let json = devices_json(sent(answer(120, ["fn=A \"B\" \\ C"])))
+    let cur = std.json.Cursor.new(json)
+    assert cur.field("devices")?.index(0)?.field("name")?.as_str()? == "A \"B\" \\ C"
+}
