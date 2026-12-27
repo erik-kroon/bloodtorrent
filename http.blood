@@ -1629,6 +1629,56 @@ pub fn exec_cast_play(
     sent
 }
 
+/// Load a list on the TV that another program on this Mac hands out, at `path` of its port `list_port`: an HLS list of fragmented MP4 with
+/// all of the film in it, whose times are those of the film. Nothing is made ready here and nothing is served, so no port is opened.
+/// `list_words` says that subtitles are in it, to be shown at once.
+priv fn send_list(
+    body: [u8],
+    path: str,
+    dev: torr.cast.CastDevice,
+    token: str,
+    cast_state: std.sync.Shared<std.sync.Mutex<torr.cast.CastSession>>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, torr.sys.OsExt } {
+    let port = json_u64_field(body, "list_port") ?? 0u64
+    if port == 0u64 || port > 65535u64 || !path.starts_with("/") { return .Err("provide list_port with list_path") }
+    let lan_ip = torr.sys.local_ipv4_for(dev.ip) ?? "127.0.0.1"
+    let title = json_str_field(body, "title") ?? ""
+    let start_secs = std.f64.max(json_f64_field(body, "start_secs") ?? 0.0, 0.0)
+    let sess = torr.cast.CastSession {
+        active: true,
+        device_name: dev.name.clone(),
+        device_ip: dev.ip.clone(),
+        device_port: dev.port,
+        title: title.clone(),
+        source_kind: LIST_KIND.clone(),
+        state: "LOADING",
+        current_time: start_secs,
+        duration: json_f64_field(body, "duration") ?? 0.0,
+        token: token.clone(),
+        media_content_type: "application/x-mpegurl",
+        ..torr.cast.CastSession.empty(0u16)
+    }
+    let published = std.sync.Shared.with_mutex(cast_state, { mut st =>
+        if st.token != token { return false }
+        sess.cast_port = st.cast_port
+        st = sess.clone()
+        true
+    })
+    if !published { return .Err("superseded by a newer Cast request") }
+    let (ri, ms) = match torr.cast.cast_load_media(dev.ip, dev.port, "http://$lan_ip:$port$path", "application/x-mpegurl", "FMP4", title, start_secs, "", [], .None, json_bool_field(body, "paused"), json_bool_field(body, "list_words")) {
+        .Ok(both) => both,
+        .Err(reason) => return .Err(reason),
+    }
+    sess.take_status(ms)
+    sess.volume = ri.volume
+    sess.muted = ri.muted
+    std.sync.Shared.with_mutex(cast_state, { mut st => if st.token == token { st = sess.clone() } })
+    .Ok(sess.to_json())
+}
+
+/// The kind of a session whose list another program hands out.
+priv const LIST_KIND: str = "list"
+
 /// Prepare what `body` names and load it on its TV, as the session `token`. Whatever was sent before ends with it.
 priv fn send_to_tv(
     body: [u8],
@@ -1689,6 +1739,8 @@ priv fn send_to_tv(
     let there = torr.sys.cast_tls_open(dev.ip, dev.port, 4000i32)
     if there <= 0i32 { return .Err("could not connect to Chromecast at ${dev.ip}:${dev.port}") }
     torr.sys.OsExt.cast_tls_close(there)
+
+    if json_str_field(body, "list_path") is .Some(path) { return send_list(body, path, dev, token, cast_state) }
 
     // Spin up the ephemeral LAN Cast media server on demand (0 LAN ports open at idle!)
     want_cast_srv.with { a => a.store(true, std.sync.Ordering.Release) }
@@ -2049,6 +2101,7 @@ pub fn exec_cast_control(
             })
             return .Ok(sess.to_json())
         }
+        if sess.source_kind == LIST_KIND { return .Err("whoever sent the list sends it again with other subtitles") }
         // A TV knows only the tracks that it was given with the film, so that is sent again, from where it is now.
         if sess.state != "LOADING" && torr.cast.cast_remote_control(ip, port, "status", .None, .None) is .Some((_, .Some(ms))) { sess.take_status(ms) }
         sess.captions = wanted
