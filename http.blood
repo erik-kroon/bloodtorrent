@@ -296,6 +296,9 @@ pub fn push_torrent_json(mut out: std.bytes.Bytes, t: torr.engine.TorrentSnapsho
     torr.sys.push_json_str(mut out, t.state)
     out.push_str(",\"paused\":")
     out.push_str(if t.paused { "true" } else { "false" })
+    out.push_str(if t.waits { ",\"waits\":true" } else { "" })
+    out.push_str(if t.held { ",\"held\":true" } else { "" })
+    out.push_str(if t.leads { ",\"leads\":true" } else { "" })
     if t.error is .Some(err) {
         out.push_str(",\"error\":")
         torr.sys.push_json_str(mut out, err)
@@ -503,6 +506,17 @@ priv fn sat_less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
 /// Serve a Range or full file stream:
 /// - **Finished files:** ZERO-COPY kernel `std.os.sendfile` straight from page cache to TCP!
 /// - **Unfinished files:** Instant `StreamUrgent` preemption + microsecond piece wakeup + `pread`!
+/// Whether whoever asked has gone, as a player does that jumps elsewhere in the film. It reads nothing.
+priv fn hung_up(fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let poller = try { std.sys.Poll.open()? } catch { _ => return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let watched = try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+    let n = if watched { try { std.sys.Poll.wait(mut poller, mut events, .Some(0u64))? } catch { _ => 0u64 } } else { 0u64 }
+    std.sys.Poll.close(mut poller) ?? ()
+    // Something to read with nothing in it is the end.
+    n > 0u64 && (try std.sys.Net.readable(fd)) is .Ok(0)
+}
+
 priv fn serve_file_stream(
     fd: std.os.Fd,
     handle: torr.engine.EngineHandle,
@@ -510,7 +524,7 @@ priv fn serve_file_stream(
     file_index_opt: Option<u64>,
     is_head: bool,
     range_hdr: Option<str>,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     // 1. Find torrent (and wait up to 60s for magnet metadata resolution if still resolving!)
     let ih_opt = std.sync.Shared.with_mutex(handle.shared, { mut st =>
         match lookup_torrent(st.snapshot, id_key) {
@@ -654,7 +668,7 @@ priv fn serve_file_stream(
 
     // Wait for first piece BEFORE writing HTTP headers? No, wait for first piece so 206 starts streaming cleanly,
     // or write headers after first piece is ready (avoids empty 206 on timeout).
-    if !handle.wait_for_piece(ih, first_piece, 60000u64) {
+    if !handle.wait_while(ih, first_piece, 60000u64, { => !hung_up(fd) }) {
         return send_error_json(fd, 503u16, "piece_timeout", "timed out waiting for piece")
     }
     if !write_all_sock(fd, hdr) {
@@ -684,7 +698,7 @@ priv fn serve_file_stream(
                 cursor_piece: cur_piece,
             })
         }
-        if !handle.wait_for_piece(ih, cur_piece, 60000u64) {
+        if !handle.wait_while(ih, cur_piece, 60000u64, { => !hung_up(fd) }) {
             return false
         }
         let got = torr.storage.pread_exact_raw(file_fd.borrow().raw_fd(), mut buf.slice_mut(0u64, to_send), pos)
@@ -992,7 +1006,7 @@ pub fn dispatch_http(
     local_http_port: std.sync.Shared<std.sync.Atomic<u64>>,
     want_cast_srv: std.sync.Shared<std.sync.Atomic<bool>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+) -> bool needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
     // Auth check when non-loopback token is enabled
     if ctx.api_token is .Some(tok) {
         if req.path != "/api/v1/health" {
@@ -1463,7 +1477,7 @@ pub fn dispatch_http(
             if act == "together" || act == "peers" {
                 return serve_together(fd, m, segs, req.body, handle)
             }
-            if m == "POST" && (act == "pause" || act == "resume" || act == "recheck") {
+            if m == "POST" && (act == "pause" || act == "resume" || act == "recheck" || act == "lead" || act == "follow") {
                 let ih_opt = std.sync.Shared.with_mutex(handle.shared, { mut st =>
                     match lookup_torrent(st.snapshot, id_key) {
                         .Some(idx) => Option<torr.sys.InfoHash>.Some(st.snapshot.torrents[idx].info_hash),
@@ -1475,6 +1489,7 @@ pub fn dispatch_http(
                 }
                 if act == "pause" { handle.send_cmd(torr.engine.EngineCmd.Pause { info_hash: ih }) }
                 else if act == "resume" { handle.send_cmd(torr.engine.EngineCmd.Resume { info_hash: ih }) }
+                else if act == "lead" || act == "follow" { handle.send_cmd(torr.engine.EngineCmd.Lead { info_hash: ih, leads: act == "lead" }) }
                 else { handle.send_cmd(torr.engine.EngineCmd.Recheck { info_hash: ih }) }
                 std.time.sleep(std.time.millis(10i64))
                 let snap = std.sync.Shared.with_mutex(handle.shared, { mut st => st.snapshot.clone() })
@@ -2460,6 +2475,7 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
     let shared = std.sync.Shared.new_mutex(torr.engine.SharedState {
         snapshot: torr.engine.empty_snapshot(now0),
         active_streams: 0u64,
+        waiters: 0u64,
         config: config.clone(),
         loopback_only,
     })
@@ -2487,6 +2503,8 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
         cpu_pct: 0.0,
         peak_cpu_pct: 0.0,
         shutdown: false,
+        line: torr.engine.Line.new(),
+        line_ns: 0u64,
     }
 
     if !loopback_only {
@@ -2543,7 +2561,17 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
                                 defer std.sys.Waker.release(move k4)
                                 torr.storage.run_verify_worker(r4, d4, k4)
                             }
+                            // Two of them, so that a second film does not wait for its peers until those of the first are found.
                             let dw = fork {
+                                let d_rx = drx.share()
+                                let c_tx = cmd_tx.share()
+                                let wk = waker.share()
+                                defer std.sync.Receiver.release(move d_rx)
+                                defer std.sync.Sink.release(move c_tx)
+                                defer std.sys.Waker.release(move wk)
+                                torr.engine.run_discovery_worker(d_rx, c_tx, wk)
+                            }
+                            let dw2 = fork {
                                 let d_rx = drx.share()
                                 let c_tx = cmd_tx.share()
                                 let wk = waker.share()
@@ -2605,6 +2633,7 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
                             std.tasks.Task.join_ok(move w3)
                             std.tasks.Task.join_ok(move w4)
                             std.tasks.Task.join_ok(move dw)
+                            std.tasks.Task.join_ok(move dw2)
                         }
                     }
                 }

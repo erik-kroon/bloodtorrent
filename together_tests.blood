@@ -114,7 +114,7 @@ priv fn run_loopback_engine(
 
 /// Ask `handle`'s engine `method path` with a JSON `body` through `dispatch_http`, over a real loopback connection: the status, and
 /// the body of the answer.
-priv fn ask(handle: EngineHandle, method: str, path: str, content_type: str, body: [u8]) -> (u16, str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+priv fn ask(handle: EngineHandle, method: str, path: str, content_type: str, body: [u8]) -> (u16, str) needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
     let listener_opt: Option<std.os.Fd> = try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433u32), 0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 4i32 })
     let .Some(listener) = listener_opt else { return (0u16, "no listener") }
     defer std.sys.Net.close_quiet(move listener)
@@ -179,7 +179,7 @@ priv fn ask(handle: EngineHandle, method: str, path: str, content_type: str, bod
     (status.to_u16(), text[(head_end + 4u64)..text.len()].clone())
 }
 
-priv fn ask_json(handle: EngineHandle, method: str, path: str, body: str) -> (u16, str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+priv fn ask_json(handle: EngineHandle, method: str, path: str, body: str) -> (u16, str) needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
     ask(handle, method, path, "application/json", body)
 }
 
@@ -250,7 +250,7 @@ priv fn by_hand_wait(fd: std.os.Fd, mut hand: ByHand, ext_id: u8, ms: u64) -> Op
 }
 
 /// What a peer that speaks the wire by hand sees of `a`, and what `a` hears of it: the extension as another client would see it.
-priv fn by_hand(mut seen: Seen, a: EngineHandle, ih: torr.sys.InfoHash) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+priv fn by_hand(mut seen: Seen, a: EngineHandle, ih: torr.sys.InfoHash) needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
     let hex = ih.to_hex()
     let on_path = "/api/v1/torrents/$hex/together"
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433u32), seen.a_port)
@@ -325,7 +325,7 @@ priv fn saw(mut seen: Seen, step: str, ok: bool) -> bool {
 }
 
 /// Everything the app does to watch together, from adding the film on both sides to stopping, through the HTTP routes.
-priv fn watch_together(a: EngineHandle, b: EngineHandle, film: Vec<u8>, private_film: Vec<u8>, ih: torr.sys.InfoHash) -> Seen needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+priv fn watch_together(a: EngineHandle, b: EngineHandle, film: Vec<u8>, private_film: Vec<u8>, ih: torr.sys.InfoHash) -> Seen needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
     let seen = Seen {}
     let hex = ih.to_hex()
     let on_path = "/api/v1/torrents/$hex/together"
@@ -416,8 +416,8 @@ priv fn loopback_config(download_dir: str) -> torr.config.Config needs { std.sys
 }
 
 /// Run two engines on loopback, `a` with its files in `dir_a` and `b` in `dir_b`, while `watch_together` asks them, and shut both down
-/// after: whether each ran, and what was seen.
-priv fn with_two_engines(dir_a: str, dir_b: str, film: Vec<u8>, private_film: Vec<u8>, ih: torr.sys.InfoHash) -> (bool, bool, Seen) needs { std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.os.Libc, torr.sys.OsExt } fails { std.sys.IoError } {
+/// after: whether each ran, and what was seen. With `wait` it is `readers_come_and_go` that asks, and only the second.
+priv fn with_two_engines(dir_a: str, dir_b: str, film: Vec<u8>, private_film: Vec<u8>, ih: torr.sys.InfoHash, wait: bool) -> (bool, bool, Seen) needs { std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.os.Libc, torr.sys.OsExt } fails { std.sys.IoError } {
     let config_a = loopback_config(dir_a)
     let config_b = loopback_config(dir_b)
     // Only for the handles: each engine wakes on its own at least every 50 ms.
@@ -468,7 +468,7 @@ priv fn with_two_engines(dir_a: str, dir_b: str, film: Vec<u8>, private_film: Ve
                             defer std.sync.Shared.release_mutex(move s)
                             run_loopback_engine(config_b, c, w, s)
                         }
-                        seen = watch_together(a, b, film, private_film, ih)
+                        seen = if wait { readers_come_and_go(b, film, ih) } else { watch_together(a, b, film, private_film, ih) }
                         a.send_cmd(EngineCmd.Shutdown {})
                         b.send_cmd(EngineCmd.Shutdown {})
                         ran_a = std.tasks.Task.join_ok(move ea)
@@ -496,7 +496,7 @@ test "two engines on loopback watch together: what one says the other hears, unt
         std.sys.Fs.make_dir_all(folder)?
         std.sys.Fs.write(std.path.join(folder, meta.files[0].rel_path), data)?
 
-        let (ran_a, ran_b, seen) = with_two_engines(dir_a, dir_b, film, private_film, meta.info_hash)?
+        let (ran_a, ran_b, seen) = with_two_engines(dir_a, dir_b, film, private_film, meta.info_hash, false)?
         assert ran_a && ran_b
         let failed: Vec<str> = []
         for (step, ok) in seen.steps {

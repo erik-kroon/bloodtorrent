@@ -113,6 +113,9 @@ pub struct TorrentSnapshot {
     pub name: str
     pub state: str
     pub paused: bool
+    pub waits: bool // a reader waits for a piece of it
+    pub held: bool // it makes room for another now
+    pub leads: bool
     pub finished: bool
     pub error: Option<str>
     pub progress_pct: f64
@@ -162,11 +165,12 @@ pub struct EngineSnapshot {
 pub linear struct PieceWaiter {
     pub info_hash: torr.sys.InfoHash
     pub piece: u32 // std.u32.MAX means waiting for metadata resolution
+    pub id: u64 // tells it from every other, for when it gives up
     pub wake: std.sync.Sink<bool>
 }
 
 pub fn release_waiter(move w: PieceWaiter) {
-    let PieceWaiter { info_hash: _, piece: _, wake } = move w
+    let PieceWaiter { info_hash: _, piece: _, id: _, wake } = move w
     std.sync.Sink.release(move wake)
 }
 
@@ -191,6 +195,7 @@ pub fn take_together_heard(mut heard: Vec<TogetherNote>, info_hash: torr.sys.Inf
 
 pub struct SharedState {
     pub snapshot: EngineSnapshot
+    pub waiters: u64 = 0u64 // so many readers have waited so far
     pub active_streams: u64
     pub config: torr.config.Config
     pub loopback_only: bool
@@ -203,6 +208,8 @@ pub enum EngineCmd {
     PeersDiscovered { info_hash: torr.sys.InfoHash, peers: Vec<torr.wire.CompactPeer> }
     Pause { info_hash: torr.sys.InfoHash }
     Resume { info_hash: torr.sys.InfoHash }
+    Lead { info_hash: torr.sys.InfoHash, leads: bool }
+    Leave { info_hash: torr.sys.InfoHash, id: u64 }
     Recheck { info_hash: torr.sys.InfoHash }
     Remove { info_hash: torr.sys.InfoHash, delete_files: bool }
     StreamUrgent { info_hash: torr.sys.InfoHash, file_index: u64, urgent_start: u32, urgent_end: u32, cursor_piece: u32 }
@@ -233,6 +240,8 @@ pub struct Torrent {
     pub active_in_flight: u32
     pub urgent_pieces: Vec<u32>
     pub waited_pieces: Vec<u32> // what readers wait for, the latest last
+    pub leads: bool // what its readers wait for goes before all that other torrents fetch: see `line.blood`
+    pub held: bool // it makes room for another now, and asks nobody for anything
     pub stream_cursor_piece: u32
     pub stream_file_first: u32
     pub stream_file_last: u32
@@ -277,6 +286,8 @@ pub struct Reactor {
     pub peak_cpu_pct: f64
     pub shutdown: bool
     pub together_heard: Vec<TogetherNote> = []
+    pub line: Line = Line.new()
+    pub line_ns: u64 = 0u64
 }
 
 /// Handle used by the HTTP server and CLI to communicate with the running reactor.
@@ -325,8 +336,18 @@ pub fn EngineHandle.release(move h: EngineHandle) {
 
 /// Wait until a specific piece is verified (or `piece == std.u32.MAX` for metadata resolution).
 pub fn EngineHandle.wait_for_piece(h: EngineHandle, info_hash: torr.sys.InfoHash, piece: u32, timeout_ms: u64) -> bool {
-    let already = std.sync.Shared.with_mutex(h.shared, { mut st =>
-        is_piece_ready_in_snapshot(st.snapshot, info_hash, piece)
+    h.wait_while(info_hash, piece, timeout_ms, { => true })
+}
+
+/// How often a reader that waits looks whether it is still wanted.
+priv const LOOK_NS: u64 = 100_000_000u64
+
+/// The same, for as long as `keep` says so. A reader that gives up says that it does, since what nobody waits for any more must not be
+/// fetched before what somebody does.
+pub fn EngineHandle.wait_while(h: EngineHandle, info_hash: torr.sys.InfoHash, piece: u32, timeout_ms: u64, keep: () -> bool) -> bool {
+    let (already, id) = std.sync.Shared.with_mutex(h.shared, { mut st =>
+        st.waiters += 1u64
+        (is_piece_ready_in_snapshot(st.snapshot, info_hash, piece), st.waiters)
     })
     if already {
         return true
@@ -334,19 +355,24 @@ pub fn EngineHandle.wait_for_piece(h: EngineHandle, info_hash: torr.sys.InfoHash
     let ch = std.sync.Channel.new<bool>(1u64)
     defer std.sync.Channel.release(move ch)
     let sink = ch.sink()
-    match h.waiter_tx.send(PieceWaiter { info_hash, piece, wake: move sink }) {
+    match h.waiter_tx.send(PieceWaiter { info_hash, piece, id, wake: move sink }) {
         .Ok(_) => h.waker.wake(),
         .Err(err) => match err {
             .Full(item) => release_waiter(move item),
             .Closed(item) => release_waiter(move item),
         },
     }
-    match ch.recv_timeout(timeout_ms * 1_000_000u64) {
-        .Ok(v) => v,
-        .Err(_) => std.sync.Shared.with_mutex(h.shared, { mut st =>
-            is_piece_ready_in_snapshot(st.snapshot, info_hash, piece)
-        }),
+    let until = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        let now = std.perf.now_ns()
+        if now >= until || !keep() { break }
+        match ch.recv_timeout(std.num.min(until - now, LOOK_NS)) {
+            .Ok(v) => return v,
+            .Err(_) => {},
+        }
     }
+    h.send_cmd(.Leave { info_hash, id })
+    std.sync.Shared.with_mutex(h.shared, { mut st => is_piece_ready_in_snapshot(st.snapshot, info_hash, piece) })
 }
 
 priv fn is_piece_ready_in_snapshot(snap: EngineSnapshot, info_hash: torr.sys.InfoHash, piece: u32) -> bool {
@@ -1008,7 +1034,7 @@ priv fn fill_peer_requests(mut r: Reactor, tidx: u64, slot: u64, now_ns: u64) {
     if !r.peers[slot].alive || !r.peers[slot].handshake_done || r.peers[slot].peer_choking {
         return
     }
-    if tidx >= r.torrents.len() || !r.torrents[tidx].alive || r.torrents[tidx].paused || r.torrents[tidx].finished {
+    if tidx >= r.torrents.len() || !r.torrents[tidx].alive || r.torrents[tidx].paused || r.torrents[tidx].finished || r.torrents[tidx].held {
         return
     }
     let (num_pieces, piece_len) = match r.torrents[tidx].meta {
@@ -1167,6 +1193,40 @@ priv fn fill_peer_requests(mut r: Reactor, tidx: u64, slot: u64, now_ns: u64) {
     }
 }
 
+/// Takes back what was requested of peer `s` with BitTorrent `Cancel`, all of it or all but what is urgent.
+priv fn take_back(mut r: Reactor, tidx: u64, s: u64, keep_urgent: bool) {
+    let kept: Vec<InFlightReq> = Vec.with_capacity(peer_in_flight_len(r.peers[s]))
+    for i in r.peers[s].req_head..r.peers[s].in_flight_reqs.len() {
+        let rq = r.peers[s].in_flight_reqs[i]
+        let is_urgent = keep_urgent && r.torrents[tidx].urgent_pieces.contains(rq.piece)
+        if is_urgent {
+            kept.push(rq)
+        } else {
+            torr.wire.write_cancel(mut r.peers[s].outbox, rq.piece, rq.begin, rq.len)
+            let pu = rq.piece.to_u64()
+            if pu < r.torrents[tidx].in_flight_slot.len() {
+                let islot = r.torrents[tidx].in_flight_slot[pu]
+                if islot >= 0i32 {
+                    let iu = islot.to_u64()
+                    let blk = (rq.begin / torr.metainfo.BLOCK_LEN).to_u64()
+                    if blk < r.torrents[tidx].in_flight[iu].block_state.len() {
+                        if r.torrents[tidx].in_flight[iu].block_state[blk] == 1u8 {
+                            r.torrents[tidx].in_flight[iu].block_state[blk] = 0u8
+                            let b32 = blk.to_u32()
+                            if b32 < r.torrents[tidx].in_flight[iu].next_block {
+                                r.torrents[tidx].in_flight[iu].next_block = b32
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r.peers[s].in_flight_reqs = move kept
+    r.peers[s].req_head = 0u64
+    r.peers[s].owned_piece = -1i32
+}
+
 /// Preempt non-urgent in-flight requests on all peers of torrent `tidx` with BitTorrent `Cancel`.
 priv fn preempt_for_urgent(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64, now_ns: u64) needs { std.sys.Poll, std.sys.Net } {
     if tidx >= r.torrents.len() || !r.torrents[tidx].alive || r.torrents[tidx].urgent_pieces.is_empty() {
@@ -1176,39 +1236,41 @@ priv fn preempt_for_urgent(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64, 
         if !r.peers[s].alive || r.peers[s].torrent_idx != tidx || !r.peers[s].handshake_done {
             continue
         }
-        let kept: Vec<InFlightReq> = Vec.with_capacity(peer_in_flight_len(r.peers[s]))
-        for i in r.peers[s].req_head..r.peers[s].in_flight_reqs.len() {
-            let rq = r.peers[s].in_flight_reqs[i]
-            let is_urgent = r.torrents[tidx].urgent_pieces.contains(rq.piece)
-            if is_urgent {
-                kept.push(rq)
-            } else {
-                torr.wire.write_cancel(mut r.peers[s].outbox, rq.piece, rq.begin, rq.len)
-                let pu = rq.piece.to_u64()
-                if pu < r.torrents[tidx].in_flight_slot.len() {
-                    let islot = r.torrents[tidx].in_flight_slot[pu]
-                    if islot >= 0i32 {
-                        let iu = islot.to_u64()
-                        let blk = (rq.begin / torr.metainfo.BLOCK_LEN).to_u64()
-                        if blk < r.torrents[tidx].in_flight[iu].block_state.len() {
-                            if r.torrents[tidx].in_flight[iu].block_state[blk] == 1u8 {
-                                r.torrents[tidx].in_flight[iu].block_state[blk] = 0u8
-                                let b32 = blk.to_u32()
-                                if b32 < r.torrents[tidx].in_flight[iu].next_block {
-                                    r.torrents[tidx].in_flight[iu].next_block = b32
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        r.peers[s].in_flight_reqs = move kept
-        r.peers[s].req_head = 0u64
-        r.peers[s].owned_piece = -1i32
+        take_back(mut r, tidx, s, true)
         fill_peer_requests(mut r, tidx, s, now_ns)
         if !flush_peer_outbox(mut poll, s, mut r.peers[s]) {
             close_peer(mut r, mut poll, s)
+        }
+    }
+}
+
+/// How long after the last bytes a torrent still counts as one that somebody sends for.
+priv const FED_NS: u64 = 2_000_000_000u64
+/// How often it is looked at who may use the line, while a torrent leads.
+priv const LINE_EVERY_NS: u64 = 20_000_000u64
+
+/// Has the torrents that are in the way of the first one make room, and lets them go on when there is room again: see `line.blood`.
+priv fn share_line(mut r: Reactor, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Poll, std.sys.Net } {
+    if sat_sub(now_ns, r.line_ns) < LINE_EVERY_NS || r.line.turn == .Open && !r.torrents.any({ t => t.alive && t.leads }) {
+        return
+    }
+    r.line_ns = now_ns
+    let wants: Vec<Want> = [Want { leads: t.leads && t.alive, waits: t.alive && !t.paused && !t.finished && !(t.urgent_pieces.is_empty() && t.waited_pieces.is_empty()) } for t in r.torrents]
+    for p in r.peers {
+        if p.alive && p.handshake_done && !p.peer_choking && sat_sub(now_ns, p.last_recv_ns) < FED_NS && p.torrent_idx < wants.len() { wants[p.torrent_idx].fed = true }
+    }
+    let first = first_in_line(wants)
+    // Only when there is one that has to make room.
+    let others = match first { .Some(f) => [i != f && r.torrents[i].alive && !r.torrents[i].paused && wants[f].holds_back(wants[i]) for i in 0u64..wants.len()], .None => [false for _ in wants] }
+    let holds = r.line.holds(if others.any({ o => o }) && first is .Some(f) { .Some((f, r.torrents[f].downloaded_raw_bytes)) } else { .None }, now_ns)
+    for t in 0u64..others.len() {
+        let held = holds && others[t]
+        if held == r.torrents[t].held { continue }
+        r.torrents[t].held = held
+        for s in 0u64..r.peers.len() {
+            if !r.peers[s].alive || r.peers[s].torrent_idx != t || !r.peers[s].handshake_done { continue }
+            if held { take_back(mut r, t, s, false) } else { fill_peer_requests(mut r, t, s, now_ns) }
+            if !flush_peer_outbox(mut poll, s, mut r.peers[s]) { close_peer(mut r, mut poll, s) }
         }
     }
 }
@@ -1443,7 +1505,7 @@ priv fn notify_piece_waiters(
     while !waiters.is_empty() {
         let w = try { waiters.pop_linear()? } catch { _ => break }
         if w.info_hash == info_hash && (w.piece == piece || t_fin || (piece == std.u32.MAX && w.piece == std.u32.MAX)) {
-            let PieceWaiter { info_hash: _, piece: _, wake } = move w
+            let PieceWaiter { info_hash: _, piece: _, id: _, wake } = move w
             let _ = wake.try_send(true)
             std.sync.Sink.release(move wake)
         } else {
@@ -2512,6 +2574,9 @@ pub fn publish_snapshot(
             paused: r.torrents[i].paused,
             finished: r.torrents[i].finished,
             error: r.torrents[i].error.clone(),
+            waits: !(r.torrents[i].urgent_pieces.is_empty() && r.torrents[i].waited_pieces.is_empty()),
+            held: r.torrents[i].held,
+            leads: r.torrents[i].leads,
             progress_pct: pct,
             downloaded_bytes: r.torrents[i].verified_bytes,
             total_bytes,
@@ -2647,6 +2712,8 @@ priv fn handle_cmd(
                 active_in_flight: 0u32,
                 urgent_pieces: [],
                 waited_pieces: [],
+                leads: false,
+                held: false,
                 stream_cursor_piece: 0u32,
                 stream_file_first: 0u32,
                 stream_file_last: 0u32,
@@ -2722,6 +2789,8 @@ priv fn handle_cmd(
                 active_in_flight: 0u32,
                 urgent_pieces: [],
                 waited_pieces: [],
+                leads: false,
+                held: false,
                 stream_cursor_piece: 0u32,
                 stream_file_first: 0u32,
                 stream_file_last: 0u32,
@@ -2841,6 +2910,27 @@ priv fn handle_cmd(
                 }
                 spawn_discovery(r, tidx, disc_tx)
                 publish_snapshot(mut r, shared, now_ns)
+            }
+        },
+        .Lead { info_hash, leads } => {
+            if find_torrent_by_hash(r, info_hash) is .Some(tidx) { r.torrents[tidx].leads = leads }
+        },
+        .Leave { info_hash, id } => {
+            // The others go on waiting.
+            let stay = Vec.new_linear<PieceWaiter>()
+            let still: Vec<u32> = []
+            while !waiters.is_empty() {
+                let w = try { waiters.pop_linear()? } catch { _ => break }
+                if w.id == id { release_waiter(move w); continue }
+                if w.info_hash == info_hash { still.push(w.piece) }
+                stay.push_linear(move w)
+            }
+            let old = std.mem.replace(mut waiters, move stay)
+            Vec.drain_with(move old, { move item => release_waiter(move item) })
+            if find_torrent_by_hash(r, info_hash) is .Some(tidx) {
+                // What is urgent beside a piece that somebody waits for belongs to that reader, and all else to the one that left.
+                r.torrents[tidx].waited_pieces.retain({ p => still.contains(p) })
+                r.torrents[tidx].urgent_pieces.retain({ p => still.any({ w => (if w > p { w - p } else { p - w }) <= URGENT_NEAR }) })
             }
         },
         .Recheck { info_hash } => {
@@ -2964,7 +3054,7 @@ pub fn run_reactor_loop(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let waiters = Vec.new_linear<PieceWaiter>()
     defer Vec.drain_with(move waiters, { move w =>
-        let PieceWaiter { info_hash: _, piece: _, wake } = move w
+        let PieceWaiter { info_hash: _, piece: _, id: _, wake } = move w
         let _ = wake.try_send(false)
         std.sync.Sink.release(move wake)
     })
@@ -3004,7 +3094,7 @@ pub fn run_reactor_loop(
                         false
                     }
                     if ready {
-                        let PieceWaiter { info_hash: _, piece: _, wake } = move w
+                        let PieceWaiter { info_hash: _, piece: _, id: _, wake } = move w
                         let _ = wake.try_send(true)
                         std.sync.Sink.release(move wake)
                     } else {
@@ -3032,6 +3122,8 @@ pub fn run_reactor_loop(
         if stop_on_first_finished && r.torrents.len() > 0u64 && r.torrents[0].finished {
             break
         }
+
+        share_line(mut r, mut poll, now_ns)
 
         // Publish periodic telemetry snapshot (skip heavy snapshot cloning during bench-worker)
         let snap_interval = if stop_on_first_finished { 40_000_000u64 } else { 100_000_000u64 }
@@ -3366,6 +3458,7 @@ pub fn run_bench_worker(config: torr.config.Config, source: str) -> str needs { 
     let shared = std.sync.Shared.new_mutex(SharedState {
         snapshot: empty_snapshot(now0),
         active_streams: 0u64,
+        waiters: 0u64,
         config: config.clone(),
         loopback_only: true,
     })
@@ -3393,6 +3486,8 @@ pub fn run_bench_worker(config: torr.config.Config, source: str) -> str needs { 
         cpu_pct: 0.0,
         peak_cpu_pct: 0.0,
         shutdown: false,
+        line: Line.new(),
+        line_ns: 0u64,
     }
 
     let _ = cmd_tx.send(move cmd)

@@ -1,0 +1,83 @@
+/// Who may use the line when two torrents are one film: a light release that shows a picture soon, and a good one that takes over. The
+/// light one leads. What a reader waits for goes before what nobody waits for, whichever torrent it is in, and of two readers the one
+/// of the torrent that leads goes first. As long as no torrent leads, every torrent fetches as it likes.
+namespace torr.engine
+
+/// What a torrent wants of the line now.
+@derive(Copy, Eq, Show)
+pub struct Want {
+    pub leads: bool = false
+    /// A reader waits for a piece of it.
+    pub waits: bool = false
+    /// Somebody sends for it. A torrent that nobody sends for holds back no other.
+    pub fed: bool = false
+}
+
+/// The torrent that all of those have to make room for that `holds_back` names, if there is one.
+pub fn first_in_line(wants: [Want]) -> Option<u64> {
+    if !wants.any({ w => w.leads }) { return .None }
+    let first: Option<u64> = .None
+    for i in 0u64..wants.len() {
+        if !wants[i].waits || !wants[i].fed { continue }
+        if first is .None || wants[i].leads { first = .Some(i) }
+    }
+    first
+}
+
+/// Whether the torrent that wants `other` makes room for the one that is first and wants `first`.
+pub fn Want.holds_back(first: Want, other: Want) -> bool { !other.waits || first.leads && !other.leads }
+
+/// Two torrents get into each other's way only when the line is what is short, and not the people who send. Nobody can see that from
+/// here, so it is tried: for a while the first has the line to itself, then both fetch, and when the first is as fast as before,
+/// there is room for both. What comes out is true of the line, whichever of the two is first, so it is kept for a while.
+@derive(Copy, Eq, Show)
+pub enum Turn { Open, Alone, Trial }
+
+pub struct Line {
+    pub turn: Turn = .Open
+    priv first: u64 = 0
+    priv since: u64 = 0
+    /// What the first had received when this turn began, and how many bytes a second came while it had the line to itself.
+    priv had: u64 = 0
+    priv alone: u64 = 0
+    /// Whether there is room for both, as the last trial found, and until when that counts.
+    priv room: bool = false
+    priv known_until: u64 = 0
+}
+
+/// A line that nobody has to make room on yet.
+pub fn Line.new() -> Line { Line {} }
+
+/// Long enough to see how fast the first is by itself, and for a few seconds of a light release on most lines.
+priv const ALONE_NS: u64 = 3_000_000_000
+priv const TRIAL_NS: u64 = 1_500_000_000
+/// How long the answer counts. People come and go, and a line is not always the same.
+priv const KNOWN_NS: u64 = 30_000_000_000
+
+/// Whether the others are held back now. `first` is the torrent that they make room for, and how many bytes it received so far. None
+/// when nothing has to be held back.
+pub fn Line.holds(mut l: Line, first: Option<(u64, u64)>, now: u64) -> bool {
+    let .Some((who, bytes)) = first else { l.turn = .Open; return false }
+    if now < l.known_until { l.turn = .Open; return !l.room }
+    if l.turn == .Open || l.first != who {
+        l.first = who
+        l.begin(.Alone, bytes, now)
+        return true
+    }
+    let took = now.saturating_sub(l.since)
+    let rate = bytes.saturating_sub(l.had).saturating_mul(1_000_000_000) / std.num.max(took, 1)
+    if l.turn == .Alone && took >= ALONE_NS { l.alone = rate; l.begin(.Trial, bytes, now) } else if l.turn == .Trial && took >= TRIAL_NS {
+        // A quarter less is what a swarm does by itself from one second to the next.
+        l.room = rate >= l.alone / 4 * 3
+        l.known_until = now + KNOWN_NS
+        l.turn = .Open
+        return !l.room
+    }
+    l.turn == .Alone
+}
+
+priv fn Line.begin(mut l: Line, turn: Turn, bytes: u64, now: u64) {
+    l.turn = turn
+    l.had = bytes
+    l.since = now
+}

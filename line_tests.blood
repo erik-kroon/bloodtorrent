@@ -1,0 +1,117 @@
+/// Two torrents that are one film, on lines and with swarms of every speed.
+namespace torr.engine
+
+const MS: u64 = 1_000_000u64
+
+test "nothing is held back as long as no torrent leads" {
+    assert first_in_line([Want { waits: true, fed: true }, Want { waits: true, fed: true }]) is .None
+    assert first_in_line([]) is .None
+}
+
+test "what a reader waits for goes first, and of two readers the one of the torrent that leads" {
+    let light = Want { leads: true, waits: true, fed: true }
+    let good = Want { waits: true, fed: true }
+    assert first_in_line([good, light]) == .Some(1u64) && light.holds_back(good)
+    // The reader of the light one has enough: now the good one goes before the rest of the light one.
+    let rest = Want { waits: false, ..light }
+    assert first_in_line([good, rest]) == .Some(0u64) && good.holds_back(rest)
+    // Nobody waits for anything, so both fetch.
+    assert first_in_line([Want { waits: false, ..good }, rest]) is .None
+}
+
+test "a torrent that nobody sends for holds back no other" {
+    let dead = Want { leads: true, waits: true, fed: false }
+    assert first_in_line([dead, Want { waits: true, fed: true }]) == .Some(1u64)
+    assert first_in_line([dead, Want { waits: false, fed: true }]) is .None
+}
+
+/// For how many of the `seconds` the others are held back, on a line where the first gets `alone` bytes a second by itself and `beside`
+/// next to another.
+priv fn held_for(seconds: u64, alone: u64, beside: u64) -> f64 {
+    let l = Line {}
+    let (bytes, held, now): (u64, u64, u64) = (0, 0, 5)
+    for _ in 0u64..seconds * 50u64 {
+        now += 20u64 * MS
+        let holds = l.holds(.Some((0u64, bytes)), now)
+        bytes += (if holds { alone } else { beside }) / 50u64
+        if holds { held += 20u64 }
+    }
+    held.to_f64() / 1000.0
+}
+
+test "on a line that is too narrow for both the first has nearly all of it" {
+    let held = held_for(60u64, 600_000u64, 300_000u64)
+    assert held > 55.0 && held < 58.0
+}
+
+test "where the people who send are what is slow, both fetch after a few seconds" {
+    assert held_for(20u64, 300_000u64, 290_000u64) < 3.1
+    assert held_for(60u64, 300_000u64, 290_000u64) < 7.0
+}
+
+test "nothing is held any longer once nobody waits, and it begins anew for another as long as nothing is known of the line" {
+    let l = Line {}
+    assert l.holds(.Some((0u64, 0u64)), 1u64) && !l.holds(.None, 2u64) && l.turn == .Open
+    assert l.holds(.Some((0u64, 0u64)), 3u64)
+    // Another one is first now, and has the line to itself from here on.
+    assert l.holds(.Some((1u64, 0u64)), 2_900u64 * MS) && l.holds(.Some((1u64, 0u64)), 5_800u64 * MS)
+    assert !l.holds(.Some((1u64, 0u64)), 5_901u64 * MS)
+}
+
+test "what a trial found is true for the other one too, so the two can take turns without another" {
+    let l = Line {}
+    let (bytes, now): (u64, u64) = (0, 0)
+    // The line is too narrow for both.
+    for _ in 0u64..240u64 { now += 20u64 * MS; bytes += if l.holds(.Some((0u64, bytes)), now) { 20_000u64 } else { 8_000u64 } }
+    for i in 0u64..1000u64 { now += 20u64 * MS; assert l.holds(.Some((i / 50u64 % 2u64, bytes)), now) }
+}
+
+/// Readers of a film that nobody sends anything of, so every one of them waits until it gives up.
+priv fn readers_come_and_go(h: EngineHandle, film: Vec<u8>, ih: torr.sys.InfoHash) -> Seen needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+    let seen = Seen {}
+    let hex = ih.to_hex()
+    let (added, _) = ask(h, "POST", "/api/v1/torrents", "application/x-bittorrent", film)
+    saw(mut seen, "the film is added", added == 200u16)
+
+    // A reader jumps to a place, waits for it, and jumps elsewhere.
+    h.send_cmd(.StreamUrgent { info_hash: ih, file_index: 0u64, urgent_start: 1u32, urgent_end: 2u32, cursor_piece: 1u32 })
+    let was_seen = false
+    let since = std.perf.now_ns()
+    let came = h.wait_while(ih, 1u32, 5000u64, { => { if snapshot_of(h, hex) is .Some(t) && t.waits { was_seen = true }; std.perf.now_ns() - since < 500u64 * MS } })
+    saw(mut seen, "it waits until it gives up", !came && was_seen && std.perf.now_ns() - since < 1500u64 * MS)
+    let gone = within(1000u64) { => snapshot_of(h, hex) is .Some(t) && !t.waits }
+    saw(mut seen, "nothing is urgent any more once it has gone", gone)
+
+    // Two wait, and one of them goes.
+    let ch = std.sync.Channel.new<bool>(1u64)
+    match h.waiter_tx.send(PieceWaiter { info_hash: ih, piece: 2u32, id: 900_001u64, wake: ch.sink() }) {
+        .Ok(_) => h.waker.wake(),
+        .Err(why) => match why { .Full(item) => release_waiter(move item), .Closed(item) => release_waiter(move item) },
+    }
+    let _ = h.wait_while(ih, 0u32, 200u64, { => true })
+    std.time.sleep(std.time.millis(300i64))
+    saw(mut seen, "what the other waits for stays urgent", snapshot_of(h, hex) is .Some(t) && t.waits)
+    h.send_cmd(.Leave { info_hash: ih, id: 900_001u64 })
+    let both_gone = within(1000u64) { => snapshot_of(h, hex) is .Some(t) && !t.waits }
+    saw(mut seen, "and goes with that one", both_gone)
+    std.sync.Channel.release(move ch)
+
+    let (_, _) = ask_json(h, "POST", "/api/v1/torrents/$hex/lead", "{}")
+    saw(mut seen, "a torrent can go first", within(1000u64) { => snapshot_of(h, hex) is .Some(t) && t.leads })
+    let (_, _) = ask_json(h, "POST", "/api/v1/torrents/$hex/follow", "{}")
+    saw(mut seen, "and no longer", within(1000u64) { => snapshot_of(h, hex) is .Some(t) && !t.leads })
+    seen
+}
+
+test "what a reader waited for is not fetched before all else once that reader has gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, torr.sys.OsExt } {
+        let dir = std.test.TempDir.new_in("/tmp", "torr-line")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let film = small_torrent("film.bin", Vec.filled<u8>(80_000u64, 7u8), false)
+        let meta = torr.metainfo.parse_torrent(film)?
+        let (ran_a, ran_b, seen) = with_two_engines(std.path.join(dir.path(), "a"), std.path.join(dir.path(), "b"), film, [], meta.info_hash, true)?
+        assert ran_a && ran_b && seen.steps.len() == 7u64
+        let failed: Vec<str> = [s.0.clone() for s in seen.steps if !s.1]
+        assert std.text.join(failed, "; ") == ""
+    }
+}
