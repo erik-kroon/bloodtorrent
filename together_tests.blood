@@ -1,0 +1,548 @@
+/// Two engines on loopback that watch the same torrent together, asked through the same HTTP routes the app asks: one has the
+/// film, the other dials it, and what each says the other hears until it stops watching together.
+namespace torr.engine
+
+/// A single-file torrent of `data` called `name`, in pieces of 16 KiB, and private (BEP 27) when `private` says so.
+priv fn small_torrent(name: str, data: [u8], private: bool) -> Vec<u8> {
+    let piece_len: u64 = 16384u64
+    let pieces = std.bytes.Bytes.new()
+    let at: u64 = 0u64
+    while at < data.len() {
+        let end = std.num.min(at + piece_len, data.len())
+        pieces.push_bytes(std.crypto.sha1(data[at..end]))
+        at = end
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('d')
+    torr.bencode.push_str(mut out, "info")
+    out.push_byte('d')
+    torr.bencode.push_str(mut out, "length")
+    torr.bencode.push_int(mut out, data.len().to_i64())
+    torr.bencode.push_str(mut out, "name")
+    torr.bencode.push_str(mut out, name)
+    torr.bencode.push_str(mut out, "piece length")
+    torr.bencode.push_int(mut out, piece_len.to_i64())
+    torr.bencode.push_str(mut out, "pieces")
+    torr.bencode.push_bytes(mut out, pieces)
+    if private {
+        torr.bencode.push_str(mut out, "private")
+        torr.bencode.push_int(mut out, 1i64)
+    }
+    out.push_byte('e')
+    out.push_byte('e')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A reactor on loopback with `config` that listens on `listen_fd`, at `listen_port`, and has nothing to do yet.
+priv fn loopback_reactor(config: torr.config.Config, listen_fd: i32, listen_port: u16) -> Reactor needs { std.sys.Random, torr.sys.OsExt } {
+    let now = std.perf.now_ns()
+    Reactor {
+        config: config.clone(),
+        loopback_only: true,
+        peer_id: torr.sys.make_peer_id(),
+        listen_fd,
+        listen_port,
+        torrents: [],
+        peers: [],
+        next_peer_id: 1u64,
+        next_torrent_id: 1u64,
+        bufs: PieceBufs.new(),
+        started_ns: now,
+        last_snap_ns: now,
+        last_cpu_secs: torr.sys.cpu_secs(),
+        last_cpu_ns: now,
+        cpu_pct: 0.0,
+        peak_cpu_pct: 0.0,
+        shutdown: false,
+    }
+}
+
+/// One engine on loopback with `config`, until it is told to shut down: `run_daemon` without its HTTP.
+priv fn run_loopback_engine(
+    config: torr.config.Config,
+    cmd_rx: std.sync.Receiver<EngineCmd>,
+    waiter_rx: std.sync.Receiver<PieceWaiter>,
+    shared: std.sync.Shared<std.sync.Mutex<SharedState>>,
+) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, torr.sys.OsExt } {
+    let (lfd, lport) = open_bt_listener(0u16, true)
+    if lfd < 0i32 {
+        return false
+    }
+    let poll_opt: Option<std.sys.Poller> = try std.sys.Poll.open()
+    let .Some(poll) = poll_opt else { return false }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let registered: Option<()> = try std.sys.Poll.register(mut poll, lfd, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))
+    let waker_opt: Option<std.sys.Waker> = try std.sys.Poller.waker(mut poll, std.sys.Token { raw: TOKEN_WAKER })
+    let .Some(waker) = waker_opt else { return false }
+    defer std.sys.Waker.release(move waker)
+
+    let verify_ch = std.sync.Channel.new<torr.storage.VerifyJob>(16u64)
+    defer std.sync.Channel.release(move verify_ch)
+    let verify_tx = verify_ch.sink()
+    defer std.sync.Sink.release(move verify_tx)
+    let done_ch = std.sync.Channel.new<torr.storage.VerifyDone>(16u64)
+    defer std.sync.Channel.release(move done_ch)
+    let done_tx = done_ch.sink()
+    defer std.sync.Sink.release(move done_tx)
+    // Nobody announces anything on loopback.
+    let disc_ch = std.sync.Channel.unbounded<DiscoveryReq>()
+    defer std.sync.Channel.release(move disc_ch)
+    let disc_tx = disc_ch.sink()
+    defer std.sync.Sink.release(move disc_tx)
+
+    let reactor = loopback_reactor(config, lfd, lport)
+    verify_ch.with_receiver { vrx =>
+        done_ch.with_receiver { dnrx =>
+            scope {
+                let worker = fork {
+                    let r1 = vrx.share()
+                    let d1 = done_tx.share()
+                    let k1 = waker.share()
+                    defer std.sync.Receiver.release(move r1)
+                    defer std.sync.Sink.release(move d1)
+                    defer std.sys.Waker.release(move k1)
+                    torr.storage.run_verify_worker(r1, d1, k1)
+                }
+                run_reactor_loop(mut reactor, mut poll, cmd_rx, waiter_rx, verify_tx, dnrx, disc_tx, shared, false)
+                verify_tx.close()
+                std.tasks.Task.join_ok(move worker)
+            }
+        }
+    }
+    registered.is_some()
+}
+
+/// Ask `handle`'s engine `method path` with a JSON `body` through `dispatch_http`, over a real loopback connection: the status, and
+/// the body of the answer.
+priv fn ask(handle: EngineHandle, method: str, path: str, content_type: str, body: [u8]) -> (u16, str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+    let listener_opt: Option<std.os.Fd> = try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433u32), 0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 4i32 })
+    let .Some(listener) = listener_opt else { return (0u16, "no listener") }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0u16
+    let client_opt: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433u32), port), .None)
+    let .Some(client) = client_opt else { return (0u16, "no connection") }
+    defer std.sys.Net.close_quiet(move client)
+    let server_opt: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(server) = server_opt else { return (0u16, "not accepted") }
+    defer std.sys.Net.close_quiet(move server)
+
+    let q = path.find("?") ?? path.len()
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", content_type.clone())
+    let req = torr.http.HttpRequest {
+        method: method.clone(),
+        target: path.clone(),
+        path: path[0..q].clone(),
+        query: if q < path.len() { path[(q + 1u64)..path.len()].clone() } else { "" },
+        headers: move headers,
+        body: body.to_vec(),
+    }
+    let ctx = torr.http.ServerContext {
+        config_path: "",
+        base_url: "",
+        effective_bind: "",
+        sock_path: "",
+        http_enabled: true,
+        loopback_only: true,
+        api_token: .None,
+        ui_html: "",
+        ffmpeg_path: .None,
+        ffprobe_path: .None,
+        home_dir: "",
+    }
+    let cast_state = std.sync.Shared.new_mutex(torr.cast.CastSession.empty(0u16))
+    defer std.sync.Shared.release_mutex(move cast_state)
+    let want_local_http = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move want_local_http)
+    let local_http_port = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move local_http_port)
+    let want_cast_srv = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move want_cast_srv)
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move stop_flag)
+    let _ = torr.http.dispatch_http(server, req, ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv, stop_flag)
+    let _: Option<()> = try std.sys.Net.shutdown_write(server)
+
+    let got = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(client, mut got, 65536u64) ?? 0u64
+        if n == 0u64 { break }
+    }
+    let text = std.text.from_utf8_lossy(got)
+    let head_end = text.find("\r\n\r\n") ?? text.len()
+    if head_end == text.len() {
+        return (0u16, move text)
+    }
+    let head: str = text[0..head_end].clone()
+    let words = head.split(" ")
+    let status: u64 = if words.len() >= 2u64 { std.num.parse_u64(words[1]) ?? 0u64 } else { 0u64 }
+    (status.to_u16(), text[(head_end + 4u64)..text.len()].clone())
+}
+
+priv fn ask_json(handle: EngineHandle, method: str, path: str, body: str) -> (u16, str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+    ask(handle, method, path, "application/json", body)
+}
+
+/// Wait at most `ms` milliseconds for `ready`.
+priv fn within(ms: u64, ready: () -> bool) -> bool needs { std.sys.Clock } {
+    let until = std.perf.now_ns() + ms * 1_000_000u64
+    loop {
+        if ready() { return true }
+        if std.perf.now_ns() >= until { return false }
+        std.time.sleep(std.time.millis(10i64))
+    }
+}
+
+priv fn snapshot_of(handle: EngineHandle, hex: str) -> Option<TorrentSnapshot> {
+    std.sync.Shared.with_mutex(handle.shared, { mut st =>
+        match torr.http.lookup_torrent(st.snapshot, hex) {
+            .Some(idx) => Option<TorrentSnapshot>.Some(st.snapshot.torrents[idx].clone()),
+            .None => Option<TorrentSnapshot>.None,
+        }
+    })
+}
+
+priv fn listen_port_of(handle: EngineHandle) -> u16 {
+    std.sync.Shared.with_mutex(handle.shared, { mut st => st.snapshot.listen_port })
+}
+
+/// A peer that speaks the wire by hand, over a non-blocking socket: what came in and is not read yet, and whether the engine's
+/// 68-byte handshake was read already.
+priv struct ByHand {
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv shook: bool = false
+}
+
+/// The extended messages that came in whole by now from the engine at the other end of `fd`, as their extension's id and payload.
+priv fn by_hand_extended(fd: std.os.Fd, mut hand: ByHand) -> Vec<(u8, Vec<u8>)> needs { std.sys.Net } {
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut hand.inbox, 65536u64) ?? 0u64
+        if n == 0u64 { break }
+    }
+    let out: Vec<(u8, Vec<u8>)> = []
+    if !hand.shook {
+        if hand.inbox.len() < torr.wire.HANDSHAKE_LEN { return out }
+        hand.inbox.consume(torr.wire.HANDSHAKE_LEN)
+        hand.shook = true
+    }
+    loop {
+        if hand.inbox.len() < 4u64 { break }
+        let len = torr.sys.read_u32_be(hand.inbox, 0u64).to_u64()
+        if hand.inbox.len() < 4u64 + len { break }
+        if len >= 2u64 && hand.inbox.byte(4u64) == torr.wire.MSG_EXTENDED {
+            out.push((hand.inbox.byte(5u64), hand.inbox.view_range(6u64, 4u64 + len).to_vec()))
+        }
+        hand.inbox.consume(4u64 + len)
+    }
+    out
+}
+
+/// Wait at most `ms` milliseconds for an extended message with the extension id `ext_id` from the engine at the other end of `fd`.
+priv fn by_hand_wait(fd: std.os.Fd, mut hand: ByHand, ext_id: u8, ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    let until = std.perf.now_ns() + ms * 1_000_000u64
+    loop {
+        for (id, payload) in by_hand_extended(fd, mut hand) {
+            if id == ext_id { return .Some(payload.clone()) }
+        }
+        if std.perf.now_ns() >= until { return .None }
+        std.time.sleep(std.time.millis(10i64))
+    }
+}
+
+/// What a peer that speaks the wire by hand sees of `a`, and what `a` hears of it: the extension as another client would see it.
+priv fn by_hand(mut seen: Seen, a: EngineHandle, ih: torr.sys.InfoHash) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+    let hex = ih.to_hex()
+    let on_path = "/api/v1/torrents/$hex/together"
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433u32), seen.a_port)
+    let fd_opt: Option<std.os.Fd> = try std.sys.Net.connect(addr, .None)
+    let .Some(fd) = fd_opt else {
+        saw(mut seen, "a peer by hand connects to a", false)
+        return
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let my_port = std.sys.Net.local_port(fd) ?? 0u16
+    let _: Option<()> = try std.sys.Net.set_nonblocking(fd, true)
+    let hand = ByHand {}
+    let out = std.bytes.Bytes.new()
+    torr.wire.write_handshake(mut out, ih, torr.sys.make_peer_id())
+    torr.wire.write_ext_handshake(mut out, .None, 250u32, true)
+    let sent: Option<()> = try std.sys.Net.send(fd, out)
+    let told = by_hand_wait(fd, mut hand, torr.wire.EXT_HANDSHAKE, 3000u64)
+    let a_id: u8 = match told {
+        .Some(p) => match torr.wire.parse_ext_handshake(p) { .Some(info) => info.together_id, .None => 0u8 },
+        .None => 0u8,
+    }
+    if !saw(mut seen, "a tells a peer by hand that it watches together", sent.is_some() && a_id == torr.wire.OUR_TOGETHER_ID) { return }
+    let counted = within(3000u64) { => snapshot_of(a, hex) is .Some(t) && t.together_peers == 1u32 }
+    saw(mut seen, "a counts the peer by hand", counted)
+
+    let _ = ask_json(a, "POST", "$on_path/say", "{\"says\":\"to you\"}")
+    let got = by_hand_wait(fd, mut hand, torr.wire.OUR_TOGETHER_ID, 3000u64)
+    saw(mut seen, "the peer by hand hears a", got is .Some(g) && g.view_of() == std.bytes.of_str("to you").view_of())
+
+    // What is too long is not kept, and what comes after it is.
+    let notes = std.bytes.Bytes.new()
+    torr.wire.write_together(mut notes, a_id, std.bytes.of_str(std.text.repeat("z", 4097u64)))
+    torr.wire.write_together(mut notes, a_id, std.bytes.of_str("from you"))
+    let _: Option<()> = try std.sys.Net.send(fd, notes)
+    let heard = ""
+    let a_heard = within(3000u64) { =>
+        let (_, h) = ask_json(a, "GET", on_path, "")
+        if h.contains("\"heard\":[{") { heard = h }
+        !heard.is_empty()
+    }
+    saw(mut seen, "a hears the peer by hand, and not what is too long: $heard", a_heard && heard == "{\"on\":true,\"peers\":1,\"heard\":[{\"from\":\"127.0.0.1:$my_port\",\"says\":\"from you\"}]}")
+
+    // Off, a says so at once, sends nothing, and hears nothing.
+    let _ = ask_json(a, "POST", on_path, "{\"on\":false}")
+    let again = by_hand_wait(fd, mut hand, torr.wire.EXT_HANDSHAKE, 3000u64)
+    let off_id: u8 = match again {
+        .Some(p) => match torr.wire.parse_ext_handshake(p) { .Some(info) => info.together_id, .None => 255u8 },
+        .None => 255u8,
+    }
+    saw(mut seen, "a tells the peer by hand that it stopped", off_id == 0u8)
+    let _ = ask_json(a, "POST", "$on_path/say", "{\"says\":\"nobody\"}")
+    let ignored = std.bytes.Bytes.new()
+    torr.wire.write_together(mut ignored, a_id, std.bytes.of_str("ignored"))
+    let _: Option<()> = try std.sys.Net.send(fd, ignored)
+    let stray = by_hand_wait(fd, mut hand, torr.wire.OUR_TOGETHER_ID, 500u64)
+    let (_, after) = ask_json(a, "GET", on_path, "")
+    let _ = saw(mut seen, "off, a neither sends nor hears: $after", stray is .None && after == "{\"on\":false,\"peers\":1,\"heard\":[]}")
+}
+
+/// What the test saw, to be checked once both engines are shut down.
+priv struct Seen {
+    priv steps: Vec<(str, bool)> = []
+    priv a_port: u16 = 0u16
+    priv heard_by_b: str = ""
+    priv heard_by_a: str = ""
+    priv after_off: str = ""
+}
+
+priv fn saw(mut seen: Seen, step: str, ok: bool) -> bool {
+    seen.steps.push((step.clone(), ok))
+    ok
+}
+
+/// Everything the app does to watch together, from adding the film on both sides to stopping, through the HTTP routes.
+priv fn watch_together(a: EngineHandle, b: EngineHandle, film: Vec<u8>, private_film: Vec<u8>, ih: torr.sys.InfoHash) -> Seen needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, torr.sys.OsExt } {
+    let seen = Seen {}
+    let hex = ih.to_hex()
+    let on_path = "/api/v1/torrents/$hex/together"
+    let (sa, _) = ask(a, "POST", "/api/v1/torrents", "application/x-bittorrent", film)
+    let (sb, _) = ask(b, "POST", "/api/v1/torrents", "application/x-bittorrent", film)
+    if !saw(mut seen, "both add the film", sa == 200u16 && sb == 200u16) { return seen }
+    let a_seeds = within(5000u64) { => snapshot_of(a, hex) is .Some(t) && t.finished && listen_port_of(a) > 0u16 }
+    if !saw(mut seen, "a has all of the film", a_seeds) { return seen }
+    seen.a_port = listen_port_of(a)
+
+    // Before anyone is told where the other is.
+    let (s404, _) = ask_json(a, "GET", "/api/v1/torrents/0123456789abcdef/together", "")
+    let (sbad, _) = ask_json(b, "POST", on_path, "{\"on\":\"yes\"}")
+    let (sbad_peers, _) = ask_json(b, "POST", "/api/v1/torrents/$hex/peers", "{\"peers\":\"127.0.0.1:1\"}")
+    let (sbad_say, _) = ask_json(b, "POST", "$on_path/say", "{\"said\":\"hi\"}")
+    let (slong_say, _) = ask_json(b, "POST", "$on_path/say", "{\"says\":\"${std.text.repeat("x", 4097u64)}\"}")
+    saw(mut seen, "an unknown torrent is not found and bad bodies are refused", s404 == 404u16 && sbad == 400u16 && sbad_peers == 400u16 && sbad_say == 400u16 && slong_say == 400u16)
+
+    let (sp, peers_said) = ask_json(b, "POST", "/api/v1/torrents/$hex/peers", "{\"peers\":[\"127.0.0.1:${seen.a_port}\",\"[::1]:6881\",\"nonsense\"]}")
+    saw(mut seen, "b is told where a is: $peers_said", sp == 200u16 && peers_said == "{\"added\":1}")
+    let met = within(5000u64) { => snapshot_of(a, hex) is .Some(t) && t.peers_live >= 1u32 && snapshot_of(b, hex) is .Some(u) && u.peers_live >= 1u32 }
+    if !saw(mut seen, "a and b are connected", met) { return seen }
+    let (_, quiet) = ask_json(b, "GET", on_path, "")
+    saw(mut seen, "nobody watches together yet: $quiet", quiet == "{\"on\":false,\"peers\":0,\"heard\":[]}")
+
+    let (son_a, said_a) = ask_json(a, "POST", on_path, "{\"on\":true}")
+    let (son_b, said_b) = ask_json(b, "POST", on_path, "{\"on\":true}")
+    saw(mut seen, "both turn it on", son_a == 200u16 && son_b == 200u16 && said_a == "{\"together\":true}" && said_b == "{\"together\":true}")
+    let both = within(3000u64) { => snapshot_of(a, hex) is .Some(t) && t.together_peers == 1u32 && snapshot_of(b, hex) is .Some(u) && u.together_peers == 1u32 }
+    if !saw(mut seen, "each sees the other watching together", both) { return seen }
+    let (_, listed) = ask_json(a, "GET", "/api/v1/torrents/$hex", "")
+    saw(mut seen, "the torrent says how many watch together", listed.contains("\"together_peers\":1"))
+
+    let (ssay, said) = ask_json(a, "POST", "$on_path/say", "{\"says\":\"hello\"}")
+    saw(mut seen, "a says hello", ssay == 200u16 && said == "{\"sent\":true}")
+    let heard_b = ""
+    let b_heard = within(3000u64) { =>
+        let (_, h) = ask_json(b, "GET", on_path, "")
+        if h.contains("\"heard\":[{") { heard_b = h }
+        !heard_b.is_empty()
+    }
+    saw(mut seen, "b hears it", b_heard)
+    seen.heard_by_b = heard_b
+    let (_, again) = ask_json(b, "GET", on_path, "")
+    saw(mut seen, "what was read once is gone: $again", again == "{\"on\":true,\"peers\":1,\"heard\":[]}")
+
+    // A note that is too long never goes; the next one does, with its quotes and its non-ASCII text as they are.
+    let big = std.bytes.of_str(std.text.repeat("y", 4097u64))
+    b.send_cmd(EngineCmd.TogetherSay { info_hash: ih, says: move big })
+    let (sback, _) = ask_json(b, "POST", "$on_path/say", "{\"says\":\"hi \\\"a\\\", été ❤\"}")
+    let heard_a = ""
+    let a_heard = within(3000u64) { =>
+        let (_, h) = ask_json(a, "GET", on_path, "")
+        if h.contains("\"heard\":[{") { heard_a = h }
+        !heard_a.is_empty()
+    }
+    saw(mut seen, "a hears b back", sback == 200u16 && a_heard)
+    seen.heard_by_a = heard_a
+
+    let (soff, said_off) = ask_json(b, "POST", on_path, "{\"on\":false}")
+    saw(mut seen, "b turns it off", soff == 200u16 && said_off == "{\"together\":false}")
+    let a_knows = within(3000u64) { => snapshot_of(a, hex) is .Some(t) && t.together_peers == 0u32 }
+    saw(mut seen, "a sees that b stopped", a_knows)
+    let _ = ask_json(a, "POST", "$on_path/say", "{\"says\":\"anyone?\"}")
+    std.time.sleep(std.time.millis(500i64))
+    let (_, after) = ask_json(b, "GET", on_path, "")
+    seen.after_off = after
+    by_hand(mut seen, a, ih)
+
+    // A private torrent is never watched together.
+    let (spriv, _) = ask(a, "POST", "/api/v1/torrents", "application/x-bittorrent", private_film)
+    let priv_opt: Option<torr.metainfo.Metainfo> = try torr.metainfo.parse_torrent(private_film)
+    let .Some(priv_meta) = priv_opt else { return seen }
+    let priv_hex = priv_meta.info_hash.to_hex()
+    let (spon, priv_said) = ask_json(a, "POST", "/api/v1/torrents/$priv_hex/together", "{\"on\":true}")
+    saw(mut seen, "a private torrent stays off: $priv_said", spriv == 200u16 && spon == 200u16 && priv_said == "{\"together\":false}")
+    seen
+}
+
+/// What an engine on loopback with its files in `download_dir` is set up with.
+priv fn loopback_config(download_dir: str) -> torr.config.Config needs { std.sys.Env } {
+    let config = torr.config.Config.defaults()
+    config.download_dir = download_dir.clone()
+    config.listen_port = 0u16
+    config.enable_dht = false
+    config.auto_inject_trackers = false
+    config
+}
+
+/// Run two engines on loopback, `a` with its files in `dir_a` and `b` in `dir_b`, while `watch_together` asks them, and shut both down
+/// after: whether each ran, and what was seen.
+priv fn with_two_engines(dir_a: str, dir_b: str, film: Vec<u8>, private_film: Vec<u8>, ih: torr.sys.InfoHash) -> (bool, bool, Seen) needs { std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.os.Libc, torr.sys.OsExt } fails { std.sys.IoError } {
+    let config_a = loopback_config(dir_a)
+    let config_b = loopback_config(dir_b)
+    // Only for the handles: each engine wakes on its own at least every 50 ms.
+    let idle_a = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut idle_a) ?? () }
+    let idle_b = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut idle_b) ?? () }
+    let cmd_a = std.sync.Channel.unbounded<EngineCmd>()
+    defer std.sync.Channel.release(move cmd_a)
+    let cmd_b = std.sync.Channel.unbounded<EngineCmd>()
+    defer std.sync.Channel.release(move cmd_b)
+    let wait_a = std.sync.Channel.unbounded<PieceWaiter>()
+    defer std.sync.Channel.close_drain(move wait_a, { move w => release_waiter(move w) })
+    let wait_b = std.sync.Channel.unbounded<PieceWaiter>()
+    defer std.sync.Channel.close_drain(move wait_b, { move w => release_waiter(move w) })
+    let shared_a = std.sync.Shared.new_mutex(SharedState { snapshot: empty_snapshot(0u64), active_streams: 0u64, config: config_a.clone(), loopback_only: true })
+    defer std.sync.Shared.release_mutex(move shared_a)
+    let shared_b = std.sync.Shared.new_mutex(SharedState { snapshot: empty_snapshot(0u64), active_streams: 0u64, config: config_b.clone(), loopback_only: true })
+    defer std.sync.Shared.release_mutex(move shared_b)
+    let a = EngineHandle.new(cmd_a.sink(), wait_a.sink(), std.sys.Poller.waker(mut idle_a, std.sys.Token { raw: 1u64 })?, shared_a.share())
+    defer EngineHandle.release(move a)
+    let b = EngineHandle.new(cmd_b.sink(), wait_b.sink(), std.sys.Poller.waker(mut idle_b, std.sys.Token { raw: 1u64 })?, shared_b.share())
+    defer EngineHandle.release(move b)
+
+    let seen = Seen {}
+    let ran_a = false
+    let ran_b = false
+    cmd_a.with_receiver { crx_a =>
+        wait_a.with_receiver { wrx_a =>
+            cmd_b.with_receiver { crx_b =>
+                wait_b.with_receiver { wrx_b =>
+                    scope {
+                        let ea = fork {
+                            let c = crx_a.share()
+                            let w = wrx_a.share()
+                            let s = shared_a.share()
+                            defer std.sync.Receiver.release(move c)
+                            defer std.sync.Receiver.release(move w)
+                            defer std.sync.Shared.release_mutex(move s)
+                            run_loopback_engine(config_a, c, w, s)
+                        }
+                        let eb = fork {
+                            let c = crx_b.share()
+                            let w = wrx_b.share()
+                            let s = shared_b.share()
+                            defer std.sync.Receiver.release(move c)
+                            defer std.sync.Receiver.release(move w)
+                            defer std.sync.Shared.release_mutex(move s)
+                            run_loopback_engine(config_b, c, w, s)
+                        }
+                        seen = watch_together(a, b, film, private_film, ih)
+                        a.send_cmd(EngineCmd.Shutdown {})
+                        b.send_cmd(EngineCmd.Shutdown {})
+                        ran_a = std.tasks.Task.join_ok(move ea)
+                        ran_b = std.tasks.Task.join_ok(move eb)
+                    }
+                }
+            }
+        }
+    }
+    (ran_a, ran_b, move seen)
+}
+
+test "two engines on loopback watch together: what one says the other hears, until it stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, torr.sys.OsExt } {
+        let dir = std.test.TempDir.new_in("/tmp", "torr-together")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dir_a = std.path.join(dir.path(), "a")
+        let dir_b = std.path.join(dir.path(), "b")
+        let data: Vec<u8> = [((i * 7u64 + 3u64) % 251u64).to_u8() for i in 0u64..40000u64]
+        let film = small_torrent("film.bin", data, false)
+        let private_film = small_torrent("other.bin", data[0..20000], true)
+        let meta = torr.metainfo.parse_torrent(film)?
+        // A has the whole film already.
+        let folder = torr.storage.torrent_folder(dir_a, meta)
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(std.path.join(folder, meta.files[0].rel_path), data)?
+
+        let (ran_a, ran_b, seen) = with_two_engines(dir_a, dir_b, film, private_film, meta.info_hash)?
+        assert ran_a && ran_b
+        let failed: Vec<str> = []
+        for (step, ok) in seen.steps {
+            if !ok { failed.push(step.clone()) }
+        }
+        assert std.text.join(failed, "; ") == ""
+        assert seen.steps.len() == 22u64
+        assert seen.heard_by_b == "{\"on\":true,\"peers\":1,\"heard\":[{\"from\":\"127.0.0.1:${seen.a_port}\",\"says\":\"hello\"}]}"
+        assert seen.heard_by_a.starts_with("{\"on\":true,\"peers\":1,\"heard\":[{\"from\":\"127.0.0.1:")
+        assert seen.heard_by_a.ends_with("\",\"says\":\"hi \\\"a\\\", été ❤\"}]}")
+        assert !seen.heard_by_a.contains("yyyy") && !seen.heard_by_a.contains("127.0.0.1:${seen.a_port}\"")
+        // B no longer watches together, so it hears nothing more; that A still does, it can see.
+        assert seen.after_off == "{\"on\":false,\"peers\":1,\"heard\":[]}"
+    }
+}
+
+priv fn note(info_hash: torr.sys.InfoHash, n: u64) -> TogetherNote {
+    TogetherNote { info_hash, from: "127.0.0.1:$n", says: std.bytes.of_str("note $n") }
+}
+
+test "notes wait in the shared state until they are read, at most 512 of them, and the oldest go first" {
+    provide { std.sys.Host, torr.sys.OsExt } {
+        let ih = torr.sys.InfoHash { bytes: [1u8; 20] }
+        let config = loopback_config("/tmp/torr-together-unused")
+        let r = loopback_reactor(config, -1i32, 0u16)
+        let shared = std.sync.Shared.new_mutex(SharedState { snapshot: empty_snapshot(0u64), active_streams: 0u64, config: config.clone(), loopback_only: true })
+        defer std.sync.Shared.release_mutex(move shared)
+        for n in 0u64..500u64 { r.together_heard.push(note(ih, n)) }
+        publish_snapshot(mut r, shared, std.perf.now_ns())
+        assert r.together_heard.is_empty()
+        for n in 500u64..600u64 { r.together_heard.push(note(ih, n)) }
+        publish_snapshot(mut r, shared, std.perf.now_ns())
+        let (kept, first, last) = std.sync.Shared.with_mutex(shared, { mut st =>
+            (st.together_heard.len(), st.together_heard[0].from.clone(), st.together_heard[st.together_heard.len() - 1u64].from.clone())
+        })
+        assert kept == TOGETHER_NOTES_KEPT && first == "127.0.0.1:88" && last == "127.0.0.1:599"
+    }
+}
+
+test "reading the notes of one torrent takes those, the oldest first, and leaves those of the others" {
+    let one = torr.sys.InfoHash { bytes: [1u8; 20] }
+    let two = torr.sys.InfoHash { bytes: [2u8; 20] }
+    let heard: Vec<TogetherNote> = [note(one, 0u64), note(two, 1u64), note(one, 2u64), note(two, 3u64)]
+    let mine = take_together_heard(mut heard, one)
+    assert mine.len() == 2u64 && mine[0].from == "127.0.0.1:0" && mine[1].from == "127.0.0.1:2"
+    assert heard.len() == 2u64 && heard[0].from == "127.0.0.1:1" && heard[1].from == "127.0.0.1:3"
+    assert take_together_heard(mut heard, one).is_empty() && heard.len() == 2u64
+    assert take_together_heard(mut heard, two).len() == 2u64 && heard.is_empty()
+}

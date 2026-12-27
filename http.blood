@@ -338,6 +338,8 @@ pub fn push_torrent_json(mut out: std.bytes.Bytes, t: torr.engine.TorrentSnapsho
     out.push_str(",\"live_tcp\":")
     out.push_u64(t.peers_live.to_u64())
     out.push_str(",\"live_utp\":0}")
+    out.push_str(",\"together_peers\":")
+    out.push_u64(t.together_peers.to_u64())
     out.push_str(",\"output_folder\":")
     if t.output_folder.is_empty() {
         out.push_str("null")
@@ -1458,6 +1460,9 @@ pub fn dispatch_http(
                 out.push_byte('}')
                 return send_json(fd, 200u16, std.bytes.Bytes.into_str_lossy(move out))
             }
+            if act == "together" || act == "peers" {
+                return serve_together(fd, m, segs, req.body, handle)
+            }
             if m == "POST" && (act == "pause" || act == "resume" || act == "recheck") {
                 let ih_opt = std.sync.Shared.with_mutex(handle.shared, { mut st =>
                     match lookup_torrent(st.snapshot, id_key) {
@@ -1600,6 +1605,144 @@ pub fn dispatch_http(
     }
 
     send_error_json(fd, 404u16, "not_found", "endpoint not found")
+}
+
+/// What two people who watch a torrent together use: `POST together` with `{"on":bool}` turns it on or off, `POST together/say`
+/// with `{"says":"text"}` sends a note to everyone in the swarm who watches it too, `GET together` hands out the notes heard since
+/// it was asked last, and `POST peers` with `{"peers":["ip:port", ...]}` dials the peers that a friend's invite names.
+priv fn serve_together(fd: std.os.Fd, m: str, segs: Vec<str>, body: [u8], handle: torr.engine.EngineHandle) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let id_key = segs[0]
+    let act = segs[1]
+    let is_get = m == "GET" && act == "together" && segs.len() == 2u64
+    let is_on = m == "POST" && act == "together" && segs.len() == 2u64
+    let is_say = m == "POST" && act == "together" && segs.len() == 3u64 && segs[2] == "say"
+    let is_peers = m == "POST" && act == "peers" && segs.len() == 2u64
+    if !is_get && !is_on && !is_say && !is_peers {
+        return send_error_json(fd, 404u16, "not_found", "endpoint not found")
+    }
+    if is_get {
+        let got: Option<(bool, u32, Vec<torr.engine.TogetherNote>)> = std.sync.Shared.with_mutex(handle.shared, { mut st =>
+            match lookup_torrent(st.snapshot, id_key) {
+                .Some(idx) => {
+                    let ih = st.snapshot.torrents[idx].info_hash
+                    let on = st.snapshot.torrents[idx].together
+                    let peers = st.snapshot.torrents[idx].together_peers
+                    .Some((on, peers, torr.engine.take_together_heard(mut st.together_heard, ih)))
+                },
+                .None => .None,
+            }
+        })
+        let .Some((on, peers, heard)) = got else {
+            return send_error_json(fd, 404u16, "not_found", "torrent not found")
+        }
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        push_together_json(mut out, on, peers, heard)
+        return send_json(fd, 200u16, std.bytes.Bytes.into_str_lossy(move out))
+    }
+    let ih_opt = std.sync.Shared.with_mutex(handle.shared, { mut st =>
+        match lookup_torrent(st.snapshot, id_key) {
+            .Some(idx) => Option<torr.sys.InfoHash>.Some(st.snapshot.torrents[idx].info_hash),
+            .None => Option<torr.sys.InfoHash>.None,
+        }
+    })
+    let .Some(ih) = ih_opt else {
+        return send_error_json(fd, 404u16, "not_found", "torrent not found")
+    }
+    if is_on {
+        let .Some(on) = json_bool_opt(body, "on") else {
+            return send_error_json(fd, 400u16, "bad_request", "on must be true or false")
+        }
+        handle.send_cmd(torr.engine.EngineCmd.Together { info_hash: ih, on })
+        // The engine publishes the change at once. A private torrent is never watched together, so that one stays off.
+        let hex = ih.to_hex()
+        let now_on = false
+        for _ in 0u64..100u64 {
+            now_on = std.sync.Shared.with_mutex(handle.shared, { mut st =>
+                match lookup_torrent(st.snapshot, hex) {
+                    .Some(idx) => st.snapshot.torrents[idx].together,
+                    .None => false,
+                }
+            })
+            if now_on == on { break }
+            std.time.sleep(std.time.millis(2i64))
+        }
+        let said = if now_on { "true" } else { "false" }
+        return send_json(fd, 200u16, "{\"together\":$said}")
+    }
+    if is_say {
+        let .Some(says) = json_str_field(body, "says") else {
+            return send_error_json(fd, 400u16, "bad_request", "says must be text")
+        }
+        if says.len() > torr.wire.TOGETHER_MOST {
+            return send_error_json(fd, 400u16, "bad_request", "says is longer than ${torr.wire.TOGETHER_MOST} bytes")
+        }
+        handle.send_cmd(torr.engine.EngineCmd.TogetherSay { info_hash: ih, says: std.bytes.of_str(says) })
+        return send_json(fd, 200u16, "{\"sent\":true}")
+    }
+    let .Some(peers) = peers_in(body) else {
+        return send_error_json(fd, 400u16, "bad_request", "peers must be a list of at most $PEERS_AT_ONCE ip:port")
+    }
+    let n = peers.len()
+    if n > 0u64 {
+        handle.send_cmd(torr.engine.EngineCmd.PeersDiscovered { info_hash: ih, peers: move peers })
+    }
+    send_json(fd, 200u16, "{\"added\":$n}")
+}
+
+/// How many peers one `POST peers` may name.
+const PEERS_AT_ONCE: u64 = 50u64
+
+/// The peers that a request names to dial, `{"peers":["1.2.3.4:6881", ...]}`: nothing when the body is not that or names more than
+/// `PEERS_AT_ONCE`. A name that is not an IPv4 address with a port is left out, and so is one named twice.
+pub fn peers_in(body: [u8]) -> Option<Vec<torr.wire.CompactPeer>> {
+    let list_opt: Option<std.json.Cursor> = try std.json.Cursor.new(body).field("peers")
+    let .Some(list) = list_opt else { return .None }
+    let kind: Option<std.json.Kind> = try list.kind()
+    if !(kind is .Some(.Array)) {
+        return .None
+    }
+    let out: Vec<torr.wire.CompactPeer> = []
+    let named: u64 = 0u64
+    loop {
+        let next: Option<Option<std.json.Cursor>> = try list.next_elem()
+        let .Some(more) = next else { return .None }
+        let .Some(item) = more else { break }
+        named += 1u64
+        if named > PEERS_AT_ONCE {
+            return .None
+        }
+        let name_opt: Option<str> = try item.as_str()
+        let .Some(name) = name_opt else { continue }
+        let .Some(hp) = torr.sys.parse_host_port(name, 0u16) else { continue }
+        let .Some(ip) = torr.sys.parse_ipv4(hp.host) else { continue }
+        let cp = torr.wire.CompactPeer { ip, port: hp.port }
+        if ip != 0u32 && hp.port != 0u16 && !out.contains(cp) {
+            out.push(cp)
+        }
+    }
+    .Some(out)
+}
+
+/// `{"on":bool,"peers":N,"heard":[{"from":"ip:port","says":"text"}, ...]}`. A note that is not UTF-8 text is left out.
+pub fn push_together_json(mut out: std.bytes.Bytes, on: bool, peers: u32, heard: Vec<torr.engine.TogetherNote>) {
+    out.push_str("{\"on\":")
+    out.push_str(if on { "true" } else { "false" })
+    out.push_str(",\"peers\":")
+    out.push_u64(peers.to_u64())
+    out.push_str(",\"heard\":[")
+    let first = true
+    for note in heard {
+        if !std.bytes.is_valid_utf8(note.says) { continue }
+        let text = std.text.from_utf8_lossy(note.says)
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"from\":")
+        torr.sys.push_json_str(mut out, note.from)
+        out.push_str(",\"says\":")
+        torr.sys.push_json_str(mut out, text)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
 }
 
 /// Execute `POST /api/v1/cast/play` for either a torrent (`torrent_id`) or local video (`file_path`).

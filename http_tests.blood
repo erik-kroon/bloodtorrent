@@ -1,0 +1,32 @@
+/// What the routes for watching together read from a request, and what they answer.
+namespace torr.http
+
+test "the peers to dial are IPv4 addresses with a port, each once, and a body that names more than 50 or none is refused" {
+    let .Some(peers) = peers_in(b"{\"peers\":[\"1.2.3.4:6881\",\" 10.0.0.2:51413 \",\"1.2.3.4:6881\",\"[::1]:6881\",\"host.example:80\",\"5.6.7.8\",\"5.6.7.8:0\",\"0.0.0.0:1\",\"9.9.9.9:70000\",7,null]}") else { fail NotFound {} }
+    assert peers.len() == 2u64
+    assert peers[0] == torr.wire.CompactPeer { ip: 0x01020304u32, port: 6881u16 } && peers[1] == torr.wire.CompactPeer { ip: 0x0A000002u32, port: 51413u16 }
+    let .Some(none) = peers_in(b"{\"peers\":[]}") else { fail NotFound {} }
+    assert none.is_empty()
+    let fifty = std.text.join([ "\"127.0.0.1:${6000u64 + i}\"" for i in 0u64..50u64 ], ",")
+    let .Some(most) = peers_in(std.bytes.of_str("{\"peers\":[$fifty]}")) else { fail NotFound {} }
+    assert most.len() == 50u64
+    assert peers_in(std.bytes.of_str("{\"peers\":[$fifty,\"127.0.0.1:7000\"]}")) is .None
+    for bad in ["", "{}", "[]", "{\"peers\":\"1.2.3.4:6881\"}", "{\"peers\":{\"a\":1}}", "{\"peers\":[\"1.2.3.4:1\"", "{\"peer\":[]}"] {
+        assert peers_in(std.bytes.of_str(bad)) is .None
+    }
+}
+
+test "the notes are answered as text with where they came from, and one that is not UTF-8 is left out" {
+    let ih = torr.sys.InfoHash { bytes: [1u8; 20] }
+    let heard: Vec<torr.engine.TogetherNote> = [
+        torr.engine.TogetherNote { info_hash: ih, from: "1.2.3.4:6881", says: std.bytes.of_str("{\"t\":12.5,\"play\":true}") },
+        torr.engine.TogetherNote { info_hash: ih, from: "5.6.7.8:1", says: b"\xff\xfe" },
+        torr.engine.TogetherNote { info_hash: ih, from: "5.6.7.8:1", says: std.bytes.of_str("line\nété") },
+    ]
+    let out = std.bytes.Bytes.new()
+    push_together_json(mut out, true, 2u32, heard)
+    assert (out.to_str() ?? "") == "{\"on\":true,\"peers\":2,\"heard\":[{\"from\":\"1.2.3.4:6881\",\"says\":\"{\\\"t\\\":12.5,\\\"play\\\":true}\"},{\"from\":\"5.6.7.8:1\",\"says\":\"line\\nété\"}]}"
+    let empty = std.bytes.Bytes.new()
+    push_together_json(mut empty, false, 0u32, [])
+    assert (empty.to_str() ?? "") == "{\"on\":false,\"peers\":0,\"heard\":[]}"
+}
