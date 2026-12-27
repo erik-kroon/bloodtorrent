@@ -12,11 +12,22 @@ test "what a reader waits for goes first, and of two readers the one of the torr
     let light = Want { leads: true, waits: true, fed: true }
     let good = Want { waits: true, fed: true }
     assert first_in_line([good, light]) == .Some(1u64) && light.holds_back(good)
-    // The reader of the light one has enough: now the good one goes before the rest of the light one.
-    let rest = Want { waits: false, ..light }
-    assert first_in_line([good, rest]) == .Some(0u64) && good.holds_back(rest)
+    // The light one is all here: now nothing of it holds back the good one.
+    let whole = Want { waits: false, ..light }
+    assert first_in_line([good, whole]) == .Some(0u64)
     // Nobody waits for anything, so both fetch.
-    assert first_in_line([Want { waits: false, ..good }, rest]) is .None
+    assert first_in_line([Want { waits: false, ..good }, whole]) is .None
+}
+
+test "the torrent that leads goes first until it is all here, also when only the other one has a reader that waits" {
+    let light = Want { leads: true, lacks: true, fed: true }
+    let good = Want { waits: true, lacks: true, fed: true }
+    assert first_in_line([good, light]) == .Some(1u64) && light.holds_back(good)
+    // The player says that the good one is short now.
+    let (short, rest) = (Want { leads: true, ..good }, Want { leads: false, ..light })
+    assert first_in_line([short, rest]) == .Some(0u64) && short.holds_back(rest)
+    // Its reader has enough for the moment, and still the rest of it comes before the other.
+    assert first_in_line([Want { waits: false, ..short }, rest]) == .Some(0u64)
 }
 
 test "a torrent that nobody sends for holds back no other" {

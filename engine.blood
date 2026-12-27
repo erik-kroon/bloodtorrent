@@ -1255,7 +1255,7 @@ priv fn share_line(mut r: Reactor, mut poll: std.sys.Poller, now_ns: u64) needs 
         return
     }
     r.line_ns = now_ns
-    let wants: Vec<Want> = [Want { leads: t.leads && t.alive, waits: t.alive && !t.paused && !t.finished && !(t.urgent_pieces.is_empty() && t.waited_pieces.is_empty()) } for t in r.torrents]
+    let wants: Vec<Want> = [Want { leads: t.leads && t.alive, waits: t.alive && !t.paused && !t.finished && !(t.urgent_pieces.is_empty() && t.waited_pieces.is_empty()), lacks: t.alive && !t.paused && !t.finished } for t in r.torrents]
     for p in r.peers {
         if p.alive && p.handshake_done && !p.peer_choking && sat_sub(now_ns, p.last_recv_ns) < FED_NS && p.torrent_idx < wants.len() { wants[p.torrent_idx].fed = true }
     }

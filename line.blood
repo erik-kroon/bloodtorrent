@@ -1,6 +1,7 @@
-/// Who may use the line when two torrents are one film: a light release that shows a picture soon, and a good one that takes over. The
-/// light one leads. What a reader waits for goes before what nobody waits for, whichever torrent it is in, and of two readers the one
-/// of the torrent that leads goes first. As long as no torrent leads, every torrent fetches as it likes.
+/// Who may use the line when two torrents are one film: a light release that shows a picture soon, and a good one that takes over. Whoever
+/// plays them says which one leads, since only the player knows how much of each it has in store. The one that leads goes first until it is
+/// all here, whether a reader waits for it or not: a light release that is all here makes every jump a short one. When nobody sends for it,
+/// what a reader waits for goes before what nobody waits for. As long as no torrent leads, every torrent fetches as it likes.
 namespace torr.engine
 
 /// What a torrent wants of the line now.
@@ -9,6 +10,8 @@ pub struct Want {
     pub leads: bool = false
     /// A reader waits for a piece of it.
     pub waits: bool = false
+    /// Not all of it is here.
+    pub lacks: bool = false
     /// Somebody sends for it. A torrent that nobody sends for holds back no other.
     pub fed: bool = false
 }
@@ -18,8 +21,9 @@ pub fn first_in_line(wants: [Want]) -> Option<u64> {
     if !wants.any({ w => w.leads }) { return .None }
     let first: Option<u64> = .None
     for i in 0u64..wants.len() {
-        if !wants[i].waits || !wants[i].fed { continue }
-        if first is .None || wants[i].leads { first = .Some(i) }
+        if !wants[i].fed { continue }
+        if wants[i].leads && (wants[i].waits || wants[i].lacks) { return .Some(i) }
+        if first is .None && wants[i].waits { first = .Some(i) }
     }
     first
 }
