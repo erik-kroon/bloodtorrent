@@ -1,5 +1,6 @@
 // What the engine asks of any Unix, and Blood's std does not have: the owner-only socket, the room on a disk, the address that
-// a peer on the local network sees, a child's process group, and memory that is given back. macOS and Linux compile the same file.
+// a peer on the local network sees, who is at the other end of a connection, a child's process group, and memory that is given back.
+// macOS and Linux compile the same file.
 
 #include <stdint.h>
 #include <string.h>
@@ -153,4 +154,13 @@ void memory_give_back(const uint8_t *buf, uint64_t len, uint64_t room) {
 #else
     madvise((void *)from, to - from, MADV_DONTNEED);
 #endif
+}
+
+// The IPv4 address and port at the other end of a connected TCP socket, as (ip << 16) | port in host order, or 0 when it has none.
+uint64_t tcp_peer_v4(int32_t fd) {
+    struct sockaddr_in addr;
+    socklen_t len = sizeof(addr);
+    memset(&addr, 0, sizeof(addr));
+    if (fd < 0 || getpeername(fd, (struct sockaddr *)&addr, &len) != 0 || addr.sin_family != AF_INET) return 0;
+    return ((uint64_t)ntohl(addr.sin_addr.s_addr) << 16) | (uint64_t)ntohs(addr.sin_port);
 }

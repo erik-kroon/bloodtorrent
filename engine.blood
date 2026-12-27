@@ -56,6 +56,7 @@ pub struct Peer {
     pub supports_fast: bool
     pub peer_ut_meta_id: u8
     pub peer_ut_pex_id: u8
+    pub peer_together_id: u8 = 0u8
     pub peer_reqq: u32
     pub peer_choking: bool
     pub am_interested: bool
@@ -136,6 +137,8 @@ pub struct TorrentSnapshot {
     pub peers_seen: u32
     pub peers_dead: u32
     pub peers_seeders: u32
+    pub together: bool
+    pub together_peers: u32
 }
 
 pub struct EngineSnapshot {
@@ -167,11 +170,31 @@ pub fn release_waiter(move w: PieceWaiter) {
     std.sync.Sink.release(move wake)
 }
 
+/// A note that a peer sent about a torrent that is watched together: `from` is where it came from, as `ip:port`.
+pub struct TogetherNote {
+    pub info_hash: torr.sys.InfoHash
+    pub from: str
+    pub says: Vec<u8>
+}
+
+/// How many notes wait to be read at most; older ones go first.
+pub const TOGETHER_NOTES_KEPT: u64 = 512u64
+
+/// Take the notes about the torrent `info_hash` out of `heard`, the oldest first, and leave those about others.
+pub fn take_together_heard(mut heard: Vec<TogetherNote>, info_hash: torr.sys.InfoHash) -> Vec<TogetherNote> {
+    let mine: Vec<TogetherNote> = []
+    for note in move std.mem.replace(mut heard, []) {
+        if note.info_hash == info_hash { mine.push(move note) } else { heard.push(move note) }
+    }
+    mine
+}
+
 pub struct SharedState {
     pub snapshot: EngineSnapshot
     pub active_streams: u64
     pub config: torr.config.Config
     pub loopback_only: bool
+    pub together_heard: Vec<TogetherNote> = []
 }
 
 pub enum EngineCmd {
@@ -184,6 +207,8 @@ pub enum EngineCmd {
     Remove { info_hash: torr.sys.InfoHash, delete_files: bool }
     StreamUrgent { info_hash: torr.sys.InfoHash, file_index: u64, urgent_start: u32, urgent_end: u32, cursor_piece: u32 }
     UpdateConfig { config: torr.config.Config }
+    Together { info_hash: torr.sys.InfoHash, on: bool }
+    TogetherSay { info_hash: torr.sys.InfoHash, says: Vec<u8> }
     Shutdown {}
 }
 
@@ -230,6 +255,7 @@ pub struct Torrent {
     pub upload_bps: u64
     pub dead_peers: u32
     pub last_announce_ns: u64
+    pub together: bool = false
 }
 
 pub struct Reactor {
@@ -250,6 +276,7 @@ pub struct Reactor {
     pub cpu_pct: f64
     pub peak_cpu_pct: f64
     pub shutdown: bool
+    pub together_heard: Vec<TogetherNote> = []
 }
 
 /// Handle used by the HTTP server and CLI to communicate with the running reactor.
@@ -1512,6 +1539,30 @@ priv fn attach_metadata(
     }
 }
 
+/// Whether a torrent is watched together: a private one never is.
+priv fn together_on(t: Torrent) -> bool {
+    t.together && !t.private_flag
+}
+
+/// Queue our BEP 10 extended handshake for the peer in `slot`. It names `together` only while the torrent is watched together.
+priv fn write_ext_handshake_to(mut r: Reactor, tidx: u64, slot: u64) {
+    let msz: Option<u64> = match r.torrents[tidx].meta {
+        .Some(m) => .Some(m.raw_info.len()),
+        .None => .None,
+    }
+    let together = together_on(r.torrents[tidx])
+    torr.wire.write_ext_handshake(mut r.peers[slot].outbox, msz, 512u32, together)
+}
+
+/// Where a peer is, as `ip:port`. Of a peer that called us only its socket knows.
+priv fn peer_address(p: Peer) -> str needs { torr.sys.OsExt } {
+    if p.ip != 0u32 {
+        return "${torr.sys.format_ipv4(p.ip)}:${p.port}"
+    }
+    let (ip, port) = torr.sys.tcp_peer_v4(p.fd)
+    "${torr.sys.format_ipv4(ip)}:$port"
+}
+
 /// Process all complete wire frames sitting in `r.peers[slot].inbox` with zero per-message `consume`.
 priv fn process_peer_inbox(
     mut r: Reactor,
@@ -1556,11 +1607,7 @@ priv fn process_peer_inbox(
         pos += torr.wire.HANDSHAKE_LEN
 
         if hs.supports_ext && !r.peers[slot].ext_sent {
-            let msz: Option<u64> = match r.torrents[tidx].meta {
-                .Some(m) => .Some(m.raw_info.len()),
-                .None => .None,
-            }
-            torr.wire.write_ext_handshake(mut r.peers[slot].outbox, msz, 512u32, false)
+            write_ext_handshake_to(mut r, tidx, slot)
             r.peers[slot].ext_sent = true
         }
         // Send Bitfield / HaveAll / HaveNone + Unchoke
@@ -1791,6 +1838,7 @@ priv fn process_peer_inbox(
                     if torr.wire.parse_ext_handshake(ext_payload) is .Some(info) {
                         r.peers[slot].peer_ut_meta_id = info.ut_metadata_id
                         r.peers[slot].peer_ut_pex_id = info.ut_pex_id
+                        r.peers[slot].peer_together_id = info.together_id
                         if info.reqq > 0u32 {
                             r.peers[slot].peer_reqq = info.reqq
                         }
@@ -1847,6 +1895,15 @@ priv fn process_peer_inbox(
                     for pi in 0u64..pex.len() {
                         new_pex_peers.push(pex[pi])
                     }
+                } else if ext_id == torr.wire.OUR_TOGETHER_ID && together_on(r.torrents[tidx]) && ext_payload.len() <= torr.wire.TOGETHER_MOST {
+                    if r.together_heard.len() >= TOGETHER_NOTES_KEPT {
+                        r.together_heard.drop_front(1u64)
+                    }
+                    r.together_heard.push(TogetherNote {
+                        info_hash: r.torrents[tidx].info_hash,
+                        from: peer_address(r.peers[slot]),
+                        says: ext_payload.to_vec(),
+                    })
                 }
             }
         }
@@ -2366,6 +2423,7 @@ pub fn publish_snapshot(
         let plive: u32 = 0u32
         let pconn: u32 = 0u32
         let pseed: u32 = 0u32
+        let ptogether: u32 = 0u32
         for s in 0u64..r.peers.len() {
             if r.peers[s].alive && r.peers[s].torrent_idx == i {
                 if r.peers[s].connecting {
@@ -2374,6 +2432,9 @@ pub fn publish_snapshot(
                     plive += 1u32
                     if r.peers[s].have_all {
                         pseed += 1u32
+                    }
+                    if r.peers[s].peer_together_id > 0u8 {
+                        ptogether += 1u32
                     }
                 } else {
                     pconn += 1u32
@@ -2473,14 +2534,22 @@ pub fn publish_snapshot(
             peers_seen: pseen,
             peers_dead: pdead,
             peers_seeders: pseed,
+            together: together_on(r.torrents[i]),
+            together_peers: ptogether,
         })
     }
 
     let rss_mib = torr.sys.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)
     let up = sat_sub(now_ns, r.started_ns) / 1_000_000_000u64
     r.last_snap_ns = now_ns
+    let heard = std.mem.replace(mut r.together_heard, [])
 
     std.sync.Shared.with_mutex(shared, { mut st =>
+        st.together_heard.append_move(move heard)
+        if st.together_heard.len() > TOGETHER_NOTES_KEPT {
+            let over = st.together_heard.len() - TOGETHER_NOTES_KEPT
+            st.together_heard.drop_front(over)
+        }
         let act = st.active_streams
         st.snapshot = EngineSnapshot {
             torrents: move t_snaps,
@@ -2834,6 +2903,38 @@ priv fn handle_cmd(
                 r.torrents[tidx].disk = .None
                 r.torrents[tidx].meta = .None
                 publish_snapshot(mut r, shared, now_ns)
+            }
+        },
+        .Together { info_hash, on } => {
+            let .Some(tidx) = find_torrent_by_hash(r, info_hash) else { return }
+            // What is private stays among those its tracker lets in (BEP 27).
+            if r.torrents[tidx].private_flag || r.torrents[tidx].together == on {
+                return
+            }
+            r.torrents[tidx].together = on
+            // BEP 10 lets a handshake come again, so every peer hears of it at once.
+            for s in 0u64..r.peers.len() {
+                if r.peers[s].alive && r.peers[s].torrent_idx == tidx && r.peers[s].handshake_done && r.peers[s].ext_sent {
+                    write_ext_handshake_to(mut r, tidx, s)
+                    if !flush_peer_outbox(mut poll, s, mut r.peers[s]) {
+                        close_peer(mut r, mut poll, s)
+                    }
+                }
+            }
+            publish_snapshot(mut r, shared, now_ns)
+        },
+        .TogetherSay { info_hash, says } => {
+            let .Some(tidx) = find_torrent_by_hash(r, info_hash) else { return }
+            if !together_on(r.torrents[tidx]) || says.len() > torr.wire.TOGETHER_MOST {
+                return
+            }
+            for s in 0u64..r.peers.len() {
+                if r.peers[s].alive && r.peers[s].torrent_idx == tidx && r.peers[s].handshake_done && r.peers[s].peer_together_id > 0u8 {
+                    torr.wire.write_together(mut r.peers[s].outbox, r.peers[s].peer_together_id, says)
+                    if !flush_peer_outbox(mut poll, s, mut r.peers[s]) {
+                        close_peer(mut r, mut poll, s)
+                    }
+                }
             }
         },
         .UpdateConfig { config } => {

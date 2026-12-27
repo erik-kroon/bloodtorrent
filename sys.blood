@@ -47,6 +47,7 @@ pub shareable extern service OsExt {
     fn cast_kill_pgroup(pid: i32) = "cast_kill_pgroup"
     fn cast_pid_alive(pid: i32) -> i32 = "cast_pid_alive"
     fn memory_give_back(buf: [u8], room: u64) = "memory_give_back"
+    fn tcp_peer_v4(fd: i32) -> u64 = "tcp_peer_v4"
 }
 
 /// Default owner-only Unix domain socket path (`~/.local/state/torr/torr.sock`, zero open TCP ports!).
@@ -297,6 +298,12 @@ pub fn format_ipv4(ip: u32) -> str {
     let c = (ip >> 8u32) & 255u32
     let d = ip & 255u32
     "$a.$b.$c.$d"
+}
+
+/// The IPv4 address and port at the other end of the connected TCP socket `fd`, or zeros when it has none.
+pub fn tcp_peer_v4(fd: i32) -> (u32, u16) needs { OsExt } {
+    let at = OsExt.tcp_peer_v4(fd)
+    ((at >> 16u64).to_u32(), (at & 65535u64).to_u16())
 }
 
 pub fn is_loopback_v4(ip: u32) -> bool {

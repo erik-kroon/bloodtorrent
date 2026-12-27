@@ -21,6 +21,7 @@ Package {
             "cast_kill_pgroup",
             "cast_pid_alive",
             "memory_give_back",
+            "tcp_peer_v4",
         ]
         common: Link { c_sources: ["posix.c"] }
         linux: Link { c_sources: ["cast_linux.c"], c_flags: ["-D_GNU_SOURCE"], libs: ["curl"] }
