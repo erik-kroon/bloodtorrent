@@ -2828,7 +2828,7 @@ priv fn handle_cmd(
                 }
                 r.torrents[tidx].alive = false
                 // The pieces that were not whole yet go too: each holds a buffer as large as a piece.
-                r.torrents[tidx].in_flight = []
+                for p in move std.mem.replace(mut r.torrents[tidx].in_flight, []) { r.bufs.give(move p.buf) }
                 r.torrents[tidx].in_flight_slot = []
                 r.torrents[tidx].active_in_flight = 0u32
                 r.torrents[tidx].disk = .None
@@ -2935,7 +2935,7 @@ pub fn run_reactor_loop(
         // Publish periodic telemetry snapshot (skip heavy snapshot cloning during bench-worker)
         let snap_interval = if stop_on_first_finished { 40_000_000u64 } else { 100_000_000u64 }
         if sat_sub(now_ns, r.last_snap_ns) >= snap_interval {
-            r.bufs.rest(now_ns)
+            for buf in move r.bufs.rest(now_ns) { torr.sys.OsExt.memory_give_back(buf.view_of(), buf.cap()) }
             if stop_on_first_finished {
                 let dt_cpu = sat_sub(now_ns, r.last_cpu_ns)
                 if dt_cpu >= 40_000_000u64 {

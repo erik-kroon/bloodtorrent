@@ -2,34 +2,35 @@
 namespace torr.engine
 
 const MIB: u64 = 1024u64 * 1024u64
+const SECOND: u64 = 1_000_000_000u64
 
-/// As after so many pieces of `len` bytes that all came in at once, the last of which began at `now_ns`.
-priv fn after(pieces: u64, len: u64, now_ns: u64) -> PieceBufs {
+/// As after so many pieces of `len` bytes that all came in at once, the last of which began at the tenth second.
+priv fn after(pieces: u64, len: u64) -> PieceBufs {
     let b = PieceBufs.new()
-    let out: Vec<std.bytes.Bytes> = [b.take(len, now_ns) for _ in 0u64..pieces]
+    let out: Vec<std.bytes.Bytes> = [b.take(len, 10u64 * SECOND) for _ in 0u64..pieces]
     for buf in move out { b.give(move buf) }
     b
 }
 
-test "however many pieces come in at once, and however large they are, no more than 32 MiB is kept" {
-    for (pieces, len, kept) in [(3u64, 8u64 * MIB, 24u64 * MIB), (24u64, 8u64 * MIB, 32u64 * MIB), (24u64, 16u64 * MIB, 32u64 * MIB), (2u64, 64u64 * MIB, 0u64)] {
-        assert after(pieces, len, 0u64).kept == kept
+test "however many pieces come in at once, and however large they are, no more than 32 MiB is kept for the next" {
+    for (pieces, len, goes) in [(3u64, 8u64 * MIB, 0u64), (24u64, 8u64 * MIB, 20u64), (24u64, 16u64 * MIB, 22u64), (2u64, 64u64 * MIB, 2u64)] {
+        let b = after(pieces, len)
+        assert b.rest(11u64 * SECOND).len() == goes && b.kept <= 32u64 * MIB && b.rest(11u64 * SECOND).is_empty()
     }
 }
 
 test "a buffer is used again for the next piece, and one that is too small for it is not" {
-    let b = after(2u64, MIB, 0u64)
-    assert b.take(MIB, 1u64).len() == MIB && b.kept == MIB
+    let b = after(2u64, MIB)
+    assert b.take(MIB, 11u64 * SECOND).len() == MIB && b.kept == MIB
     // The last piece of a torrent is shorter than the others.
-    assert b.take(1000u64, 1u64).len() == 1000u64 && b.kept == 0u64
-    let c = after(2u64, MIB, 0u64)
-    assert c.take(2u64 * MIB, 1u64).len() == 2u64 * MIB && c.kept == 0u64
+    assert b.take(1000u64, 11u64 * SECOND).len() == 1000u64 && b.kept == 0u64
+    let c = after(2u64, MIB)
+    assert c.take(2u64 * MIB, 11u64 * SECOND).len() == 2u64 * MIB && c.kept == 2u64 * MIB
 }
 
-test "once no piece has begun for a while nothing is kept, and until then all of it" {
-    let b = after(4u64, 8u64 * MIB, 5_000_000_000u64)
-    b.rest(6_000_000_000u64)
-    assert b.kept == 32u64 * MIB
-    b.rest(7_000_000_000u64)
-    assert b.kept == 0u64 && b.take(MIB, 8_000_000_000u64).len() == MIB
+test "once no piece has begun for a while all of them go, and until then none that fits" {
+    let b = after(4u64, 8u64 * MIB)
+    assert b.rest(11u64 * SECOND).is_empty() && b.kept == 32u64 * MIB
+    assert b.rest(12u64 * SECOND).len() == 4u64 && b.kept == 0u64 && b.rest(13u64 * SECOND).is_empty()
+    assert b.take(MIB, 14u64 * SECOND).len() == MIB
 }

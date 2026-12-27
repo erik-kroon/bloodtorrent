@@ -1,5 +1,5 @@
 // What the engine asks of any Unix, and Blood's std does not have: the owner-only socket, the room on a disk, the address that
-// a peer on the local network sees, and a child's process group. macOS and Linux compile the same file.
+// a peer on the local network sees, a child's process group, and memory that is given back. macOS and Linux compile the same file.
 
 #include <stdint.h>
 #include <string.h>
@@ -14,6 +14,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 
 // Probe this computer's exact local LAN IPv4 interface that routes to peer_ip (sends ZERO packets!).
 int32_t cast_local_ipv4_for(const uint8_t *peer_bytes, uint64_t peer_len, uint8_t *out_buf, uint64_t out_cap) {
@@ -139,4 +140,17 @@ int32_t cast_pid_alive(int32_t pid) {
     pid_t w = waitpid(pid, &st, WNOHANG);
     if (w == pid) return 0;
     return (kill(pid, 0) == 0) ? 1 : 0;
+}
+
+// Hand the pages of a buffer that has room for `room` bytes back to the system, right before it is freed: malloc keeps blocks as
+// large as a piece for itself, and sometimes for good. What was in it is lost, and it can still be written to and freed as ever.
+void memory_give_back(const uint8_t *buf, uint64_t len, uint64_t room) {
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t from = ((uintptr_t)buf + page - 1) & ~(page - 1), to = ((uintptr_t)buf + room) & ~(page - 1);
+    if (!buf || room < len || to <= from) return;
+#if defined(__APPLE__)
+    madvise((void *)from, to - from, MADV_FREE_REUSABLE);
+#else
+    madvise((void *)from, to - from, MADV_DONTNEED);
+#endif
 }

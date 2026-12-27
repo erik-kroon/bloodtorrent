@@ -1,10 +1,10 @@
-/// The buffers that pieces are put together in. They are kept for the next pieces while a download goes on, and given back to the
-/// system once no piece has begun for a while: a buffer is as large as a piece, and some torrents have pieces of 16 MiB.
+/// The buffers that pieces are put together in. They are kept for the next pieces while a download goes on, and let go of once no
+/// piece has begun for a while: a buffer is as large as a piece, and some torrents have pieces of 16 MiB.
 namespace torr.engine
 
-/// Buffers of no more than this are kept, however many pieces come in at once. What does not fit is given back right away.
+/// While a download goes on, buffers of no more than this are kept for its next pieces.
 const MOST_KEPT: u64 = 32u64 * 1024u64 * 1024u64
-/// So long no piece has begun before all of them are given back.
+/// So long no piece has begun before all of them are let go of.
 const KEPT_NS: u64 = 2_000_000_000u64
 
 pub struct PieceBufs {
@@ -20,26 +20,33 @@ pub fn PieceBufs.new() -> PieceBufs { PieceBufs { free: [], kept: 0u64, taken_ns
 /// A buffer of `len` bytes for a piece that begins now. What is in it is whatever was there before.
 pub fn PieceBufs.take(mut b: PieceBufs, len: u64, now_ns: u64) -> std.bytes.Bytes {
     b.taken_ns = now_ns
-    while (try b.free.pop()).ok() is .Some(buf) {
+    let i = b.free.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b.free[i].cap() < len { continue }
+        let buf = b.free.swap_remove(i) ?? std.bytes.Bytes.new()
         b.kept = b.kept.saturating_sub(buf.cap())
-        if buf.cap() >= len {
-            buf.resize(len, 0u8)
-            return buf
-        }
+        buf.resize(len, 0u8)
+        return buf
     }
     std.bytes.Bytes.zeroed(len)
 }
 
-/// Takes back the buffer of a piece that is through.
+/// Takes back the buffer of a piece that is through, or that nobody wants any more.
 pub fn PieceBufs.give(mut b: PieceBufs, move buf: std.bytes.Bytes) {
-    if buf.cap() == 0u64 || b.kept + buf.cap() > MOST_KEPT { return }
+    if buf.cap() == 0u64 { return }
     b.kept += buf.cap()
     b.free.push(move buf)
 }
 
-/// Gives all of them back to the system when no piece has begun for a while. Call it now and then.
-pub fn PieceBufs.rest(mut b: PieceBufs, now_ns: u64) {
-    if b.free.is_empty() || now_ns.saturating_sub(b.taken_ns) < KEPT_NS { return }
-    b.free = []
-    b.kept = 0u64
+/// The buffers to let go of now: those that are too many, and all of them when no piece has begun for a while. Call it now and then.
+pub fn PieceBufs.rest(mut b: PieceBufs, now_ns: u64) -> Vec<std.bytes.Bytes> {
+    let most = if now_ns.saturating_sub(b.taken_ns) >= KEPT_NS { 0u64 } else { MOST_KEPT }
+    let out: Vec<std.bytes.Bytes> = []
+    while b.kept > most && !b.free.is_empty() {
+        let buf = b.free.swap_remove(0u64) ?? std.bytes.Bytes.new()
+        b.kept = b.kept.saturating_sub(buf.cap())
+        out.push(move buf)
+    }
+    out
 }
