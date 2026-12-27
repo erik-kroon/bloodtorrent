@@ -2336,7 +2336,7 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
         peers: [],
         next_peer_id: 1u64,
         next_torrent_id: 1u64,
-        free_bufs: Vec.with_capacity(24u64),
+        bufs: torr.engine.PieceBufs.new(),
         started_ns: now0,
         last_snap_ns: now0,
         last_cpu_secs: cpu0,

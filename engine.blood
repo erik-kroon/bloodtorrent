@@ -8,7 +8,6 @@ const TOKEN_PEER_BASE: u64 = 100u64
 
 const MAX_INBOX: u64 = 4u64 * 1024u64 * 1024u64
 const RECV_CHUNK: u64 = 262144u64
-const MAX_POOL_BUFS: u64 = 24u64
 
 @inline(always)
 priv fn sat_sub(a: u64, b: u64) -> u64 {
@@ -243,7 +242,7 @@ pub struct Reactor {
     pub peers: Vec<Peer>
     pub next_peer_id: u64
     pub next_torrent_id: u64
-    pub free_bufs: Vec<std.bytes.Bytes>
+    pub bufs: PieceBufs
     pub started_ns: u64
     pub last_snap_ns: u64
     pub last_cpu_secs: f64
@@ -450,24 +449,6 @@ priv fn peer_pop_in_flight(mut p: Peer, piece: u32, begin: u32) {
             let _ = try { p.in_flight_reqs.pop()? } catch { _ => InFlightReq { piece: 0u32, begin: 0u32, len: 0u32, sent_ns: 0u64 } }
             return
         }
-    }
-}
-
-priv fn alloc_piece_buf(mut r: Reactor, piece_len: u32) -> std.bytes.Bytes {
-    let target = piece_len.to_u64()
-    while r.free_bufs.len() > 0u64 {
-        let b = try { r.free_bufs.pop()? } catch { _ => break }
-        if b.cap() >= target {
-            b.resize(target, 0u8)
-            return b
-        }
-    }
-    std.bytes.Bytes.zeroed(target)
-}
-
-priv fn recycle_piece_buf(mut r: Reactor, move buf: std.bytes.Bytes) {
-    if r.free_bufs.len() < MAX_POOL_BUFS {
-        r.free_bufs.push(move buf)
     }
 }
 
@@ -787,7 +768,7 @@ priv fn effective_window(r: Reactor, tidx: u64, slot: u64) -> u64 {
     std.num.min(std.num.max(bps / 2u64 / torr.metainfo.BLOCK_LEN.to_u64(), STREAM_WINDOW_LEAST), most)
 }
 
-/// Ensure an `InFlightPiece` slot exists for `piece`, borrowing a pooled buffer.
+/// Ensure an `InFlightPiece` slot exists for `piece`, with a buffer to put it together in.
 priv fn ensure_in_flight(mut r: Reactor, tidx: u64, piece: u32, owner_peer: u64) -> Option<u64> {
     let pu = piece.to_u64()
     if pu >= r.torrents[tidx].in_flight_slot.len() {
@@ -808,7 +789,7 @@ priv fn ensure_in_flight(mut r: Reactor, tidx: u64, piece: u32, owner_peer: u64)
     if plen == 0u32 || nblocks == 0u32 {
         return .None
     }
-    let buf = alloc_piece_buf(mut r, plen)
+    let buf = r.bufs.take(plen.to_u64(), std.perf.now_ns())
     // Reuse an inactive slot in `in_flight` (and its `block_state` Vec!) if available
     let free_slot: Option<u64> = .None
     for i in 0u64..r.torrents[tidx].in_flight.len() {
@@ -1301,7 +1282,7 @@ priv fn on_verify_done(
     shared: std.sync.Shared<std.sync.Mutex<SharedState>>,
     now_ns: u64,
 ) needs { std.sys.Poll, std.sys.Net } {
-    recycle_piece_buf(mut r, move done.buf)
+    r.bufs.give(move done.buf)
     let tidx_opt: Option<u64> = .None
     for i in 0u64..r.torrents.len() {
         if r.torrents[i].alive && r.torrents[i].id == done.torrent_id {
@@ -2846,6 +2827,10 @@ priv fn handle_cmd(
                     let _ = try { std.sys.Fs.remove_tree(folder)?; true } catch { _ => false }
                 }
                 r.torrents[tidx].alive = false
+                // The pieces that were not whole yet go too: each holds a buffer as large as a piece.
+                r.torrents[tidx].in_flight = []
+                r.torrents[tidx].in_flight_slot = []
+                r.torrents[tidx].active_in_flight = 0u32
                 r.torrents[tidx].disk = .None
                 r.torrents[tidx].meta = .None
                 publish_snapshot(mut r, shared, now_ns)
@@ -2950,6 +2935,7 @@ pub fn run_reactor_loop(
         // Publish periodic telemetry snapshot (skip heavy snapshot cloning during bench-worker)
         let snap_interval = if stop_on_first_finished { 40_000_000u64 } else { 100_000_000u64 }
         if sat_sub(now_ns, r.last_snap_ns) >= snap_interval {
+            r.bufs.rest(now_ns)
             if stop_on_first_finished {
                 let dt_cpu = sat_sub(now_ns, r.last_cpu_ns)
                 if dt_cpu >= 40_000_000u64 {
@@ -3298,7 +3284,7 @@ pub fn run_bench_worker(config: torr.config.Config, source: str) -> str needs { 
         peers: [],
         next_peer_id: 1u64,
         next_torrent_id: 1u64,
-        free_bufs: Vec.with_capacity(MAX_POOL_BUFS),
+        bufs: PieceBufs.new(),
         started_ns: start_ns,
         last_snap_ns: start_ns,
         last_cpu_secs: cpu_before,
