@@ -1,0 +1,65 @@
+/// Trackers of every kind at once, and one whose name nobody knows.
+namespace torr.engine
+
+priv const MARK: u32 = 0x5EED_1234u32
+
+priv fn put_be(mut b: Vec<u8>, n: u32) { for i in 0u64..4u64 { b.push((n >> (24u32 - i.to_u32() * 8u32) & 0xFFu32).to_u8()) } }
+
+/// A tracker on this computer that knows one peer, 10.1.2.3:6881, and tells everybody who asks properly.
+priv fn be_a_tracker(sock: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    let got = std.bytes.Bytes.with_capacity(2048u64)
+    for _ in 0u64..2u64 {
+        got.clear()
+        let from: Option<std.sys.SocketAddr> = try { .Some(std.sys.Net.recv_from(sock, mut got, 2048u64)?.addr) } catch { _ => .None }
+        let .Some(who) = from else { return }
+        let answer: Vec<u8> = []
+        if got.len() == 16u64 {
+            // It wants to talk: a number to go on with.
+            put_be(mut answer, 0u32)
+            put_be(mut answer, torr.sys.read_u32_be(got, 12u64))
+            put_be(mut answer, MARK)
+            put_be(mut answer, MARK)
+        } else if got.len() >= 98u64 && torr.sys.read_u32_be(got, 0u64) == MARK {
+            put_be(mut answer, 1u32)
+            put_be(mut answer, torr.sys.read_u32_be(got, 12u64))
+            for n in [1800u32, 0u32, 1u32, 0x0A01_0203u32] { put_be(mut answer, n) }
+            answer.push(0x1Au8)
+            answer.push(0xE1u8)
+        }
+        let _ = try { std.sys.Net.send_to(sock, who, answer)?; true } catch { _ => false }
+    }
+}
+
+test "a tracker is asked and heard at once, however long the name of another one is looked up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: 1u64 })?
+        defer std.sys.Waker.release(move waker)
+        let sock = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move sock)
+        std.sys.Net.bind(sock, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16))?
+        let port = std.sys.Net.local_port(sock)?
+        let ch = std.sync.Channel.new<EngineCmd>(8u64)
+        defer std.sync.Channel.release(move ch)
+        // macOS looks for the first one in the house for five seconds. Nobody is there.
+        let urls = ["udp://nobody-has-this-name.local:6969/announce", "udp://127.0.0.1:$port/announce", "udp://no such address"]
+        let since = std.perf.now_ns()
+        let (peer, took): (u32, u64) = scope {
+            let tracker = fork { be_a_tracker(sock) }
+            let asks = fork {
+                let tx = ch.sink()
+                let wk = waker.share()
+                defer std.sync.Sink.release(move tx)
+                defer std.sys.Waker.release(move wk)
+                run_udp_trackers_streaming(urls, torr.sys.InfoHash { bytes: [7u8; 20] }, [1u8; 20], 6881u16, 1u64, false, tx, wk)
+            }
+            let first: Option<EngineCmd> = ch.recv_timeout(8_000_000_000u64).ok()
+            let at = std.perf.now_ns() - since
+            std.tasks.Task.join_ok(move tracker)
+            std.tasks.Task.join_ok(move asks)
+            (match move first { .Some(.PeersDiscovered { peers, .. }) => if peers.len() == 1u64 && peers[0].port == 6881u16 { peers[0].ip } else { 0u32 }, _ => 0u32 }, at)
+        }
+        assert peer == 0x0A01_0203u32 && took < 2_000_000_000u64
+    }
+}
