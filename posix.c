@@ -1,12 +1,16 @@
 // What the engine asks of any Unix, and Blood's std does not have: the owner-only socket, the room on a disk, the address that
-// a peer on the local network sees, who is at the other end of a connection, a child's process group, and memory that is given back.
+// a peer on the local network sees, which network interfaces there are, who is at the other end of a connection, a child's process
+// group, and memory that is given back.
 // macOS and Linux compile the same file.
 
+#include <ifaddrs.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -51,6 +55,28 @@ int32_t cast_local_ipv4_for(const uint8_t *peer_bytes, uint64_t peer_len, uint8_
     size_t n = strlen(tmp);
     if (n >= out_cap) return -1;
     memcpy(out_buf, tmp, n);
+    return (int32_t)n;
+}
+
+// Every network interface that is up and has an IPv4 address, one on each line: its number, its name, that address, and 1 when it is a
+// tunnel or 0. One whose other end is gone does not count as up. Says how many bytes that is, or -1.
+int32_t iface_list(uint8_t *out, uint64_t cap) {
+    struct ifaddrs *all = NULL;
+    if (!out || getifaddrs(&all) != 0) return -1;
+    size_t n = 0;
+    for (struct ifaddrs *a = all; a; a = a->ifa_next) {
+        if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET) continue;
+        if (!(a->ifa_flags & IFF_UP) || !(a->ifa_flags & IFF_RUNNING)) continue;
+        char ip[INET_ADDRSTRLEN], line[128];
+        unsigned index = if_nametoindex(a->ifa_name);
+        if (!index || !inet_ntop(AF_INET, &((struct sockaddr_in *)a->ifa_addr)->sin_addr, ip, sizeof(ip))) continue;
+        int tunnel = (a->ifa_flags & IFF_POINTOPOINT) && !(a->ifa_flags & IFF_LOOPBACK);
+        int len = snprintf(line, sizeof(line), "%u %s %s %d\n", index, a->ifa_name, ip, tunnel);
+        if (len <= 0 || (size_t)len >= sizeof(line) || n + (size_t)len > cap) continue;
+        memcpy(out + n, line, (size_t)len);
+        n += (size_t)len;
+    }
+    freeifaddrs(all);
     return (int32_t)n;
 }
 

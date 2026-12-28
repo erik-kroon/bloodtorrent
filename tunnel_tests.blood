@@ -1,0 +1,60 @@
+/// Torrents through one interface only: which one is meant, and that nothing goes out while it is gone.
+namespace torr.tunnel
+
+test "an interface goes by its name or by its address, and what is no line of the list is passed over" {
+    let all = read_list("1 lo0 127.0.0.1 0\n9 utun4 10.2.0.2 1\n9 utun4 10.2.0.3 1\nnonsense\n0 en7 10.0.0.1 0\n5 en0 not.an.address 0\n4294967295 en9 10.0.0.9 0\n")
+    assert all.len() == 3 && all[1] == Interface { index: 9, name: "utun4", address: "10.2.0.2", tunnel: true }
+    for wanted in ["utun4", "10.2.0.2", "10.2.0.3"] { assert find(all, wanted) is .Some(i) && i.index == 9 }
+    for wanted in ["utun", "10.2.0", "", "wg0"] { assert find(all, wanted) is .None }
+    assert render_json(all[1..2]) == "{\"interfaces\":[{\"name\":\"utun4\",\"address\":\"10.2.0.2\",\"tunnel\":true}]}" && render_json([]) == "{\"interfaces\":[]}"
+}
+
+test "this computer has its own address on an interface that is no tunnel, and one that is not there is not open" {
+    provide { torr.sys.OsExt } {
+        assert find(list(), "127.0.0.1") is .Some(own) && !own.tunnel && own.index > 0 && find(list(), own.name) is .Some(_)
+        assert is_open(.None) && is_open(.Some("127.0.0.1")) && !is_open(.Some("nowhere0")) && !is_open(.Some("192.0.2.77"))
+        // The same answer as long as it stays, and none for one that is not there.
+        assert standing("127.0.0.1").ends_with(" 127.0.0.1") && standing("127.0.0.1") == standing("127.0.0.1") && standing("nowhere0").is_empty()
+    }
+}
+
+test "a call goes through the interface that was chosen, and none is made while that is gone" {
+    provide { std.sys.Host, std.os.Libc, torr.sys.OsExt } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, std.sys.Net.local_port(door)?)
+        for bind in [Option<str>.None, .Some("127.0.0.1")] {
+            let fd = dial(to, 2_000_000_000, bind)?
+            assert (try std.sys.Net.send(fd, std.bytes.of_str("hello"))).is_ok()
+            std.sys.Net.close_quiet(move fd)
+            let caller = std.sys.Net.accept(door)?
+            std.sys.Net.close_quiet(move caller)
+        }
+        let gone: Option<str> = .Some("nowhere0")
+        assert (try reaches(to, gone)) is .Err(_) && (try begins(to, gone)) is .Err(_) && (try speaks(to, gone)) is .Err(_)
+        // Nobody called.
+        let called = try { std.sys.Net.close_quiet(std.sys.Net.accept_nonblocking(door)?); true } catch { _ => false }
+        assert !called
+    }
+}
+
+test "what is tied to one interface does not leave by another" {
+    provide { std.sys.Host, std.os.Libc, torr.sys.OsExt } {
+        // An address that belongs to nobody, and that only the network could lead to.
+        let away = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xC000_024D), 9)
+        assert (try reaches(away, .Some("127.0.0.1"))) is .Err(_) && (try speaks(away, .Some("127.0.0.1"))) is .Err(_)
+    }
+}
+
+priv fn reaches(to: std.sys.SocketAddr, bind: Option<str>) needs { std.sys.Net, std.sys.Poll, std.os.Libc, torr.sys.OsExt } fails { std.sys.IoError } { std.sys.Net.close_quiet(dial(to, 300_000_000, bind)?) }
+
+priv fn begins(to: std.sys.SocketAddr, bind: Option<str>) needs { std.sys.Net, std.os.Libc, torr.sys.OsExt } fails { std.sys.IoError } {
+    match dial_start(to, bind)? { .Connected(f) => std.sys.Net.close_quiet(move f), .InProgress(f) => std.sys.Net.close_quiet(move f) }
+}
+
+priv fn speaks(to: std.sys.SocketAddr, bind: Option<str>) needs { std.sys.Net, std.os.Libc, torr.sys.OsExt } fails { std.sys.IoError } {
+    let fd = datagrams(bind)?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send_to(fd, to, std.bytes.of_str("hello"))?
+}

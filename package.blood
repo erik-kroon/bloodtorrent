@@ -12,6 +12,7 @@ Package {
             "cast_tls_recv_message",
             "cast_tls_close",
             "cast_local_ipv4_for",
+            "iface_list",
             "cast_disk_free_bytes",
             "cast_discover_json",
             "cast_ask_network",

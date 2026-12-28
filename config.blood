@@ -435,7 +435,7 @@ pub fn fields_json(home_dir: str) -> str {
     out.push_str("{\"apply\":\"reload\",\"default\":true,\"key\":\"enable_dht\",\"schema\":{\"description\":\"Find peers through the DHT. Needed for magnets without trackers.\",\"type\":\"boolean\"}},")
     out.push_str("{\"apply\":\"reload\",\"default\":true,\"key\":\"enable_lsd\",\"schema\":{\"description\":\"Find peers on the local network.\",\"type\":\"boolean\"}},")
     out.push_str("{\"apply\":\"reload\",\"default\":true,\"key\":\"enable_upnp\",\"schema\":{\"description\":\"Ask the router to forward listen_port.\",\"type\":\"boolean\"}},")
-    out.push_str("{\"apply\":\"reload\",\"default\":null,\"key\":\"bind_interface\",\"schema\":{\"description\":\"Only use this network interface for torrent traffic.\",\"type\":[\"string\",\"null\"]}},")
+    out.push_str("{\"apply\":\"restart\",\"default\":null,\"key\":\"bind_interface\",\"schema\":{\"description\":\"Only use this network interface for torrent traffic, by its name or by an IPv4 address that it has. While it is gone nothing is fetched.\",\"type\":[\"string\",\"null\"]}},")
     out.push_str("{\"apply\":\"reload\",\"default\":3000,\"key\":\"peer_connect_timeout_ms\",\"schema\":{\"description\":\"Give up on a connection attempt after this long.\",\"minimum\":0,\"type\":\"integer\"}},")
     out.push_str("{\"apply\":\"reload\",\"default\":10000,\"key\":\"peer_read_write_timeout_ms\",\"schema\":{\"description\":\"Drop a peer that is silent for this long.\",\"minimum\":0,\"type\":\"integer\"}},")
     out.push_str("{\"apply\":\"live\",\"default\":128,\"key\":\"peer_request_window\",\"schema\":{\"description\":\"Outstanding 16 KiB requests per peer.\",\"minimum\":0,\"type\":\"integer\"}},")

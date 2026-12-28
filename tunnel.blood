@@ -1,0 +1,134 @@
+/// Torrents through one network interface only, as that of a VPN. `bind_interface` says which: by its name, such as "wg0", or by an IPv4
+/// address that it has, such as "10.2.0.2". macOS gives a tunnel another name whenever it comes back, and its address mostly stays.
+///
+/// Every socket that goes out for a torrent is opened here, and is tied to the interface before it sends anything. While that is gone none
+/// is opened, and one that was open has nowhere else to go, so nothing ever leaves by another way.
+namespace torr.tunnel
+
+/// A network interface that is up. One with several addresses is there once for each.
+@derive(Eq)
+pub struct Interface {
+    pub index: u32
+    pub name: str
+    pub address: str
+    /// It leads to one other end, as a tunnel does, and not to a network.
+    pub tunnel: bool
+}
+
+/// Reads what `iface_list` writes: "5 utun4 10.2.0.2 1" on each line.
+priv fn read_list(said: str) -> Vec<Interface> {
+    let out: Vec<Interface> = []
+    for line in said.lines() {
+        let words = line.split(" ")
+        if words.len() != 4 { continue }
+        let index: Option<u64> = try std.num.parse_u64(words[0])
+        let .Some(n) = index else { continue }
+        if n == 0 || n > 0x7FFF_FFFF || words[1].is_empty() || torr.sys.parse_ipv4(words[2]) is .None { continue }
+        out.push(Interface { index: n.to_u32(), name: words[1].clone(), address: words[2].clone(), tunnel: words[3] == "1" })
+    }
+    out
+}
+
+/// All that are up and have an IPv4 address.
+pub fn list() -> Vec<Interface> needs { torr.sys.OsExt } {
+    let raw = std.bytes.Bytes.zeroed(16384)
+    let n = torr.sys.OsExt.iface_list(mut raw.slice_mut(0, 16384))
+    if n <= 0 { return [] }
+    raw.truncate(n.to_u64())
+    read_list(std.bytes.Bytes.into_str_lossy(move raw))
+}
+
+/// The one of `all` that goes by `wanted`, a name or an address.
+priv fn find(all: [Interface], wanted: str) -> Option<Interface> {
+    for i in all { if i.name == wanted || i.address == wanted { return .Some(i.clone()) } }
+    .None
+}
+
+/// Which one goes by `wanted` now, and with which address, or "" while there is none. It is another answer when a tunnel came back in
+/// between, and what was open before that is dead then.
+pub fn standing(wanted: str) -> str needs { torr.sys.OsExt } { match find(list(), wanted) { .Some(i) => "${i.index} ${i.address}", .None => "" } }
+
+/// Whether torrents can go out now: always when no interface was chosen, and else while that one is there.
+pub fn is_open(bind: Option<str>) -> bool needs { torr.sys.OsExt } {
+    match bind { .Some(wanted) => find(list(), wanted) is .Some(_), .None => true }
+}
+
+/// `IP_BOUND_IF` of macOS and `SO_BINDTOIFINDEX` of Linux. Both take the number of an interface, and neither asks for rights.
+priv const IP_BOUND_IF: i32 = 25
+priv const SO_BINDTOIFINDEX: i32 = 62
+
+/// Ties `fd` to the interface `wanted`. `ENETUNREACH` when that is not there.
+priv fn hold(fd: std.os.Fd, wanted: str) needs { std.os.Libc, torr.sys.OsExt } fails { std.os.Errno } {
+    let .Some(i) = find(list(), wanted) else { fail std.os.Errno { code: std.os.ENETUNREACH } }
+    if std.os.target() is .MacOs { std.os.set_option(fd, 0, IP_BOUND_IF, i.index.to_i32())? } else { std.os.set_option(fd, std.os.SOL_SOCKET, SO_BINDTOIFINDEX, i.index.to_i32())? }
+}
+
+/// A socket for datagrams, as trackers and the DHT speak in.
+pub fn datagrams(bind: Option<str>) -> std.os.Fd needs { std.sys.Net, std.os.Libc, torr.sys.OsExt } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    let .Some(wanted) = bind else { return fd }
+    let failed: Option<i32> = try { hold(fd, wanted)?; .None } catch { std.os.Errno { code } => .Some(code) }
+    let .Some(code) = failed else { return fd }
+    std.sys.Net.close_quiet(move fd)
+    fail std.sys.io_of(code, "")
+}
+
+/// Begins to connect to `addr`, as `Net.connect_start` does.
+pub fn dial_start(addr: std.sys.SocketAddr, bind: Option<str>) -> std.os.TcpConnectStart needs { std.sys.Net, std.os.Libc, torr.sys.OsExt } fails { std.sys.IoError } {
+    let .Some(wanted) = bind else { return std.sys.Net.connect_start(addr)? }
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    let code: i32 = try {
+        hold(fd, wanted)?
+        std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)?
+        std.os.connect_fd(fd, addr)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if code == 0 { return .Connected(fd) }
+    if code == std.os.EINPROGRESS || code == std.os.EINTR { return .InProgress(fd) }
+    std.sys.Net.close_quiet(move fd)
+    fail std.sys.io_of(code, addr.text())
+}
+
+/// Connects to `addr` within `most` nanoseconds. What comes back waits when it is read.
+pub fn dial(addr: std.sys.SocketAddr, most: u64, bind: Option<str>) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.os.Libc, torr.sys.OsExt } fails { std.sys.IoError } {
+    if bind is .None { return std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (most / 1_000_000_000).to_i64(), nsec: (most % 1_000_000_000).to_i64() }))? }
+    let (fd, waits) = match dial_start(addr, bind)? { .Connected(f) => (std.os.into_raw(move f), false), .InProgress(f) => (std.os.into_raw(move f), true) }
+    let open = std.os.from_raw(fd)
+    let done: Result<(), std.sys.IoError> = try finish_dial(open, most, waits)
+    if done is .Ok(_) { return open }
+    std.sys.Net.close_quiet(move open)
+    done?
+    fail std.sys.io_of(std.os.ETIMEDOUT, addr.text())
+}
+
+priv fn finish_dial(fd: std.os.Fd, most: u64, waits: bool) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if waits {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        if std.sys.Poll.wait(mut poller, mut events, .Some(most))? == 0 { fail std.sys.io_of(std.os.ETIMEDOUT, "") }
+        std.sys.Net.connect_finish(fd)?
+    }
+    std.sys.Net.set_nonblocking(fd, false)?
+}
+
+/// What the app asks for, to offer the tunnels that are there.
+pub fn render_json(all: [Interface]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"interfaces\":[")
+    for n in 0..all.len() {
+        if n > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        torr.sys.push_json_str(mut out, all[n].name)
+        out.push_str(",\"address\":")
+        torr.sys.push_json_str(mut out, all[n].address)
+        out.push_str(",\"tunnel\":")
+        out.push_str(if all[n].tunnel { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}

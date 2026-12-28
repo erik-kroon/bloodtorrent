@@ -124,7 +124,8 @@ pub fn announce_http(
     left: u64,
     event: str,
     loopback_only: bool,
-) -> AnnounceResult needs { std.sys.Net, std.sys.Dns, std.os.Libc } {
+    bind: Option<str>,
+) -> AnnounceResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc, torr.sys.OsExt } {
     let empty = AnnounceResult { peers: [], interval_secs: 60u64 }
     let .Some(u) = torr.sys.parse_url(url_str) else { return empty }
     if u.scheme != "http" {
@@ -132,8 +133,7 @@ pub fn announce_http(
     }
     let .Some(ip) = resolve_v4(u.host, loopback_only) else { return empty }
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), u.port)
-    let timeout = std.os.Timespec { sec: 3i64, nsec: 0i64 }
-    let fd = try { std.sys.Net.connect(addr, .Some(timeout))? } catch { _ => return empty }
+    let fd = try { torr.tunnel.dial(addr, 3_000_000_000u64, bind)? } catch { _ => return empty }
     defer std.sys.Net.close_quiet(move fd)
 
     let raw_fd = fd.borrow().raw_fd()
@@ -248,7 +248,8 @@ pub fn announce_udp(
     left: u64,
     event_code: u32,
     loopback_only: bool,
-) -> AnnounceResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    bind: Option<str>,
+) -> AnnounceResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc, torr.sys.OsExt } {
     let empty = AnnounceResult { peers: [], interval_secs: 120u64 }
     let .Some(u) = torr.sys.parse_url(url_str) else { return empty }
     if u.scheme != "udp" {
@@ -257,7 +258,7 @@ pub fn announce_udp(
     let .Some(ip) = resolve_v4(u.host, loopback_only) else { return empty }
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), u.port)
 
-    let sock = try { std.sys.Net.socket(.V4, .Datagram)? } catch { _ => return empty }
+    let sock = try { torr.tunnel.datagrams(bind)? } catch { _ => return empty }
     defer std.sys.Net.close_quiet(move sock)
     let _ = try { std.sys.Net.set_nonblocking(sock, true)?; true } catch { _ => false }
     let poller = try { std.sys.Poll.open()? } catch { _ => return empty }
@@ -334,9 +335,9 @@ pub fn build_dht_get_peers(tx: [u8; 2], node_id: [u8; 20], info_hash: torr.sys.I
 }
 
 /// Perform a bounded BEP 5 DHT iterative `get_peers` lookup across public bootstrap routers.
-pub fn dht_find_peers(info_hash: torr.sys.InfoHash, node_id: [u8; 20], max_ms: u64) -> Vec<torr.wire.CompactPeer> needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
+pub fn dht_find_peers(info_hash: torr.sys.InfoHash, node_id: [u8; 20], max_ms: u64, bind: Option<str>) -> Vec<torr.wire.CompactPeer> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc, torr.sys.OsExt } {
     let found: Vec<torr.wire.CompactPeer> = []
-    let sock = try { std.sys.Net.socket(.V4, .Datagram)? } catch { _ => return found }
+    let sock = try { torr.tunnel.datagrams(bind)? } catch { _ => return found }
     defer std.sys.Net.close_quiet(move sock)
     let _ = try { std.sys.Net.set_nonblocking(sock, true)?; true } catch { _ => false }
     let poller = try { std.sys.Poll.open()? } catch { _ => return found }

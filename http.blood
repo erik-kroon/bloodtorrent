@@ -482,6 +482,8 @@ pub fn render_stats_json(snap: torr.engine.EngineSnapshot, ctx: ServerContext, c
         .Some(bi) => torr.sys.push_json_str(mut out, bi),
         .None => out.push_str("null"),
     }
+    out.push_str(",\"open\":")
+    out.push_str(if torr.tunnel.is_open(cfg.bind_interface) { "true" } else { "false" })
     let free_b = torr.sys.disk_free_bytes(cfg.download_dir)
     out.push_str("},\"disk_free_bytes\":")
     if free_b > 0u64 {
@@ -1500,6 +1502,11 @@ pub fn dispatch_http(
         return send_json(fd, 200u16, torr.catalog.render_catalog_json(ddir, entries))
     }
 
+    // The interfaces that `bind_interface` can name
+    if m == "GET" && p == "/api/v1/interfaces" {
+        return send_json(fd, 200u16, torr.tunnel.render_json(torr.tunnel.list()))
+    }
+
     // Config routes
     if m == "GET" && p == "/api/v1/config" {
         let cfg = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.clone() })
@@ -1515,6 +1522,7 @@ pub fn dispatch_http(
     }
     if m == "PATCH" && p == "/api/v1/config" {
         let cfg = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.clone() })
+        let bound = cfg.bind_interface.clone()
         let keys = [
             "download_dir", "api_bind", "listen_port", "enable_tcp", "enable_utp",
             "enable_dht", "enable_lsd", "enable_upnp", "bind_interface",
@@ -1538,7 +1546,7 @@ pub fn dispatch_http(
         }
         handle.send_cmd(torr.engine.EngineCmd.UpdateConfig { config: cfg.clone() })
         let _ = try { std.sys.Fs.write_atomic(ctx.config_path, cfg.to_toml())?; true } catch { _ => false }
-        return send_json(fd, 200u16, "{\"config\":${cfg.to_json()},\"changed\":[],\"reloaded\":false,\"restart_required\":[]}")
+        return send_json(fd, 200u16, "{\"config\":${cfg.to_json()},\"changed\":[],\"reloaded\":false,\"restart_required\":[${if cfg.bind_interface == bound { "" } else { "\"bind_interface\"" }}]}")
     }
     if m == "POST" && p == "/api/v1/reload" {
         return send_json(fd, 200u16, "{\"reloaded\":true,\"applied\":[]}")
@@ -2473,6 +2481,9 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
         config: config.clone(),
         loopback_only,
         peer_id,
+        bound_to: .None,
+        calls_left: 0u32,
+        calls_ns: 0u64,
         listen_fd: lfd,
         listen_port: lport,
         torrents: [],

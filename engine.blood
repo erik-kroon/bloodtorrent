@@ -262,6 +262,11 @@ pub struct Reactor {
     pub config: torr.config.Config
     pub loopback_only: bool
     pub peer_id: [u8; 20]
+    /// The one interface that torrents go through, as `torr.tunnel.standing` said last, or nothing before it was asked.
+    pub bound_to: Option<str>
+    /// How often everybody is called again after it came back, and when that is next.
+    pub calls_left: u32
+    pub calls_ns: u64
     pub listen_fd: i32
     pub listen_port: u16
     pub torrents: Vec<Torrent>
@@ -594,11 +599,15 @@ priv fn close_peer(mut r: Reactor, mut poll: std.sys.Poller, slot: u64) needs { 
 }
 
 /// Connect to a newly discovered peer for torrent `tidx`.
-priv fn dial_peer(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64, cp: torr.wire.CompactPeer) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+priv fn dial_peer(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64, cp: torr.wire.CompactPeer) needs { std.sys.Poll, std.sys.Net, std.os.Libc, torr.sys.OsExt } {
     if tidx >= r.torrents.len() || !r.torrents[tidx].alive || r.torrents[tidx].paused || r.torrents[tidx].finished {
         return
     }
     if r.loopback_only && !torr.sys.is_loopback_v4(cp.ip) {
+        return
+    }
+    // Nobody can be called now, and is called once the interface is back.
+    if r.bound_to is .Some(on) && on.is_empty() {
         return
     }
     if cp.port == r.listen_port && torr.sys.is_loopback_v4(cp.ip) {
@@ -626,7 +635,7 @@ priv fn dial_peer(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64, cp: torr.
 
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(cp.ip), cp.port)
     let started = try {
-        std.sys.Net.connect_start(addr)?
+        torr.tunnel.dial_start(addr, r.config.bind_interface)?
     } catch {
         _ => return,
     }
@@ -2052,14 +2061,18 @@ priv fn spawn_discovery(
         info_hash: ih,
         trackers: move trackers,
         peer_id: r.peer_id,
-        listen_port: r.listen_port,
+        listen_port: told_port(r),
         left,
         private_flag: priv_flag,
         enable_dht: r.config.enable_dht && !priv_flag && !r.loopback_only,
         loopback_only: r.loopback_only,
+        bind: r.config.bind_interface.clone(),
     }
     let _ = disc_tx.send(move req)
 }
+
+/// The port that trackers hear. Through an interface of its own nobody can call the engine, and some trackers take no 0.
+priv fn told_port(r: Reactor) -> u16 { if r.listen_port > 0 || r.config.bind_interface is .None { r.listen_port } else if r.config.listen_port > 0 { r.config.listen_port } else { 51413 } }
 
 pub struct DiscoveryReq {
     pub info_hash: torr.sys.InfoHash
@@ -2070,6 +2083,8 @@ pub struct DiscoveryReq {
     pub private_flag: bool
     pub enable_dht: bool
     pub loopback_only: bool
+    /// The one interface that torrents go through, or none for whichever the system takes.
+    pub bind: Option<str>
 }
 
 priv struct UdpPending {
@@ -2089,9 +2104,10 @@ priv fn run_udp_trackers_streaming(
     listen_port: u16,
     left: u64,
     loopback_only: bool,
+    bind: Option<str>,
     cmd_tx: std.sync.Sink<EngineCmd>,
     waker: std.sys.Waker,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc, torr.sys.OsExt } {
     let udp_urls: Vec<str> = []
     for i in 0u64..urls.len() {
         if urls[i].starts_with("udp://") {
@@ -2101,7 +2117,7 @@ priv fn run_udp_trackers_streaming(
     if udp_urls.is_empty() {
         return
     }
-    let sock = try { std.sys.Net.socket(.V4, .Datagram)? } catch { _ => return }
+    let sock = try { torr.tunnel.datagrams(bind)? } catch { _ => return }
     defer std.sys.Net.close_quiet(move sock)
     let _ = try { std.sys.Net.set_nonblocking(sock, true)?; true } catch { _ => false }
     let poller = try { std.sys.Poll.open()? } catch { _ => return }
@@ -2196,10 +2212,11 @@ priv fn run_dht_streaming(
     info_hash: torr.sys.InfoHash,
     node_id: [u8; 20],
     max_ms: u64,
+    bind: Option<str>,
     cmd_tx: std.sync.Sink<EngineCmd>,
     waker: std.sys.Waker,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
-    let sock = try { std.sys.Net.socket(.V4, .Datagram)? } catch { _ => return }
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc, torr.sys.OsExt } {
+    let sock = try { torr.tunnel.datagrams(bind)? } catch { _ => return }
     defer std.sys.Net.close_quiet(move sock)
     let _ = try { std.sys.Net.set_nonblocking(sock, true)?; true } catch { _ => false }
     let poller = try { std.sys.Poll.open()? } catch { _ => return }
@@ -2314,7 +2331,7 @@ pub fn run_discovery_worker(
     rx: std.sync.Receiver<DiscoveryReq>,
     cmd_tx: std.sync.Sink<EngineCmd>,
     waker: std.sys.Waker,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.os.Libc, torr.sys.OsExt } {
     loop {
         let req = try { rx.recv()? } catch { _ => break }
         // Fast synchronous path for loopback benchmarks (zero fork overhead!)
@@ -2322,9 +2339,9 @@ pub fn run_discovery_worker(
             for i in 0u64..req.trackers.len() {
                 let tr = req.trackers[i]
                 let res = if tr.starts_with("http://") {
-                    torr.tracker.announce_http(tr, req.info_hash, req.peer_id, req.listen_port, 0u64, 0u64, req.left, "started", true)
+                    torr.tracker.announce_http(tr, req.info_hash, req.peer_id, req.listen_port, 0u64, 0u64, req.left, "started", true, req.bind)
                 } else if tr.starts_with("udp://") {
-                    torr.tracker.announce_udp(tr, req.info_hash, req.peer_id, req.listen_port, 0u64, 0u64, req.left, 2u32, true)
+                    torr.tracker.announce_udp(tr, req.info_hash, req.peer_id, req.listen_port, 0u64, 0u64, req.left, 2u32, true, req.bind)
                 } else {
                     torr.tracker.AnnounceResult { peers: [], interval_secs: 60u64 }
                 }
@@ -2343,6 +2360,9 @@ pub fn run_discovery_worker(
         let lport = req.listen_port
         let left = req.left
         let do_dht = req.enable_dht
+        // Without the interface that was chosen nobody is asked, and no name is looked up either.
+        if !torr.tunnel.is_open(req.bind) { continue }
+        let (bind_http, bind_udp, bind_dht) = (req.bind.clone(), req.bind.clone(), req.bind.clone())
         scope {
             let f_http = fork {
                 let tx = cmd_tx.share()
@@ -2351,7 +2371,7 @@ pub fn run_discovery_worker(
                 defer std.sys.Waker.release(move wk)
                 for i in 0u64..tr_http.len() {
                     if tr_http[i].starts_with("http://") {
-                        let res = torr.tracker.announce_http(tr_http[i], ih, pid, lport, 0u64, 0u64, left, "started", false)
+                        let res = torr.tracker.announce_http(tr_http[i], ih, pid, lport, 0u64, 0u64, left, "started", false, bind_http)
                         if !res.peers.is_empty() {
                             let _ = tx.send(EngineCmd.PeersDiscovered { info_hash: ih, peers: move res.peers })
                             wk.wake()
@@ -2364,7 +2384,7 @@ pub fn run_discovery_worker(
                 let wk = waker.share()
                 defer std.sync.Sink.release(move tx)
                 defer std.sys.Waker.release(move wk)
-                run_udp_trackers_streaming(tr_udp, ih, pid, lport, left, false, tx, wk)
+                run_udp_trackers_streaming(tr_udp, ih, pid, lport, left, false, bind_udp, tx, wk)
             }
             let f_dht = fork {
                 let tx = cmd_tx.share()
@@ -2372,7 +2392,7 @@ pub fn run_discovery_worker(
                 defer std.sync.Sink.release(move tx)
                 defer std.sys.Waker.release(move wk)
                 if do_dht {
-                    run_dht_streaming(ih, pid, 6000u64, tx, wk)
+                    run_dht_streaming(ih, pid, 6000u64, bind_dht, tx, wk)
                 }
             }
             std.tasks.Task.join_ok(move f_http)
@@ -2573,7 +2593,8 @@ pub fn publish_snapshot(
 
 /// Lazily bind the incoming BitTorrent TCP listener on the first torrent added (0 open TCP ports at idle!).
 priv fn ensure_bt_listener(mut r: Reactor, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
-    if r.listen_fd >= 0i32 {
+    // Whoever called in at another interface would learn that this computer has the torrent, and at which address it is.
+    if r.listen_fd >= 0i32 || r.config.bind_interface is .Some(_) {
         return
     }
     let (lfd, lport) = open_bt_listener(r.config.listen_port, r.loopback_only)
@@ -2938,7 +2959,10 @@ priv fn handle_cmd(
             }
         },
         .UpdateConfig { config } => {
+            // What is open now is tied to the interface of before, so another one counts from the next start on.
+            let bound = r.config.bind_interface.clone()
             r.config = move config
+            r.config.bind_interface = move bound
             std.sync.Shared.with_mutex(shared, { mut st =>
                 st.config = r.config.clone()
             })
@@ -2947,6 +2971,41 @@ priv fn handle_cmd(
             r.shutdown = true
         },
     }
+}
+
+/// An interface that only just came back can lead nowhere for a moment, as before a VPN has greeted the other side. So everybody is called at
+/// once, and whoever is not there then again after 1, 3, 7 and 15 seconds.
+priv const CALLS_AGAIN: u32 = 4
+
+/// The interface that torrents go through went, or came back, or has another address: what was open on it is dead, so all of it is let go
+/// of at once, and everybody is called again as soon as there is a way. Whether that was so.
+priv fn follow_interface(mut r: Reactor, mut poll: std.sys.Poller, disc_tx: std.sync.Sink<DiscoveryReq>, now_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.os.Libc, torr.sys.OsExt } {
+    let .Some(wanted) = r.config.bind_interface.clone() else { return false }
+    let now_on = torr.tunnel.standing(wanted)
+    let before = std.mem.replace(mut r.bound_to, .Some(now_on.clone()))
+    if before is .None || before == .Some(now_on.clone()) {
+        if r.calls_left > 0 && now_ns >= r.calls_ns {
+            r.calls_ns = now_ns + (1_000_000_000u64 << (CALLS_AGAIN + 1 - r.calls_left))
+            r.calls_left -= 1
+            for i in 0..r.torrents.len() { call_absent(mut r, mut poll, i) }
+        }
+        return false
+    }
+    for s in 0..r.peers.len() { if r.peers[s].alive { close_peer(mut r, mut poll, s) } }
+    r.calls_left = if now_on.is_empty() { 0 } else { CALLS_AGAIN }
+    r.calls_ns = now_ns + 1_000_000_000
+    for i in 0..r.torrents.len() {
+        call_absent(mut r, mut poll, i)
+        if !now_on.is_empty() && r.torrents[i].alive && !r.torrents[i].paused && !r.torrents[i].finished { spawn_discovery(r, i, disc_tx) }
+    }
+    true
+}
+
+/// Calls everybody who is known to have torrent `tidx` and is not connected, also those who were called before.
+priv fn call_absent(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64) needs { std.sys.Poll, std.sys.Net, std.os.Libc, torr.sys.OsExt } {
+    r.torrents[tidx].dialed_peers.clear()
+    for p in r.peers { if p.alive && p.torrent_idx == tidx { let _ = r.torrents[tidx].dialed_peers.insert((p.ip.to_u64() << 16) | p.port.to_u64()) } }
+    for cp in r.torrents[tidx].known_peers.clone() { dial_peer(mut r, mut poll, tidx, cp) }
 }
 
 /// Main kqueue reactor event loop.
@@ -3074,6 +3133,7 @@ pub fn run_reactor_loop(
                     }
                 }
             }
+            if follow_interface(mut r, mut poll, disc_tx, now_ns) { closed_any = true }
             // Refill peer slots from known_peers and periodically re-announce WAN torrents
             if !stop_on_first_finished && !r.loopback_only {
                 for ti in 0u64..r.torrents.len() {
@@ -3379,6 +3439,9 @@ pub fn run_bench_worker(config: torr.config.Config, source: str) -> str needs { 
         config: config.clone(),
         loopback_only: true,
         peer_id,
+        bound_to: .None,
+        calls_left: 0u32,
+        calls_ns: 0u64,
         listen_fd: lfd,
         listen_port: lport,
         torrents: [],

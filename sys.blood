@@ -38,6 +38,7 @@ pub shareable extern service OsExt {
     fn cast_tls_recv_message(handle: i32, mut buf: [u8], timeout_ms: i32) -> i32 = "cast_tls_recv_message"
     fn cast_tls_close(handle: i32) = "cast_tls_close"
     fn cast_local_ipv4_for(peer_ip: [u8], mut out_buf: [u8]) -> i32 = "cast_local_ipv4_for"
+    fn iface_list(mut out_buf: [u8]) -> i32 = "iface_list"
     fn cast_disk_free_bytes(path: [u8]) -> u64 = "cast_disk_free_bytes"
     fn cast_discover_json(mut out_buf: [u8], timeout_ms: i32) -> i32 = "cast_discover_json"
     fn cast_ask_network(question: [u8], mut out_buf: [u8], timeout_ms: i32) -> i32 = "cast_ask_network"
