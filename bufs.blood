@@ -17,6 +17,9 @@ pub struct PieceBufs {
 
 pub fn PieceBufs.new() -> PieceBufs { PieceBufs { free: [], kept: 0u64, taken_ns: 0u64 } }
 
+/// Keep the deadline for returning buffers even when the last transfer stopped.
+fn PieceBufs.has_spares(b: PieceBufs) -> bool { b.kept > 0u64 }
+
 /// A buffer of `len` bytes for a piece that begins now. What is in it is whatever was there before.
 pub fn PieceBufs.take(mut b: PieceBufs, len: u64, now_ns: u64) -> std.bytes.Bytes {
     b.taken_ns = now_ns

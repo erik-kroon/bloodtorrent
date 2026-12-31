@@ -153,6 +153,7 @@ priv fn ask(handle: EngineHandle, method: str, path: str, content_type: str, bod
         ffprobe_path: .None,
         home_dir: "",
     }
+    defer ctx.close()
     let cast_state = std.sync.Shared.new_mutex(torr.cast.CastSession.empty(0u16))
     defer std.sync.Shared.release_mutex(move cast_state)
     let want_local_http = std.sync.Shared.new_atomic<bool>(false)
@@ -482,6 +483,27 @@ priv fn with_two_engines(dir_a: str, dir_b: str, film: Vec<u8>, private_film: Ve
         }
     }
     (ran_a, ran_b, move seen)
+}
+
+test "a quiet reactor slows down only after pending buffers and notes are cleared" {
+    provide { std.sys.Host, torr.sys.OsExt } {
+        let r = loopback_reactor(loopback_config("unused"), -1i32, 0u16)
+        r.loopback_only = false
+        let quiet = reactor_wait_ns(r, false, r.last_snap_ns)
+        assert quiet == 1_000_000_000u64
+        assert reactor_wait_ns(r, false, r.last_snap_ns + 1u64) == 50_000_000u64
+        assert reactor_wait_ns(r, true, r.last_snap_ns) == 10_000_000u64
+        r.config.bind_interface = .Some("test")
+        assert reactor_wait_ns(r, false, r.last_snap_ns) == 50_000_000u64
+        r.config.bind_interface = .None
+        let buf = r.bufs.take(64u64, 1u64)
+        r.bufs.give(move buf)
+        assert reactor_wait_ns(r, false, r.last_snap_ns) == 50_000_000u64
+        let _ = r.bufs.rest(3_000_000_000u64)
+        assert reactor_wait_ns(r, false, r.last_snap_ns) == quiet
+        r.together_heard.push(note(torr.sys.InfoHash { bytes: [1u8; 20] }, 1u64))
+        assert reactor_wait_ns(r, false, r.last_snap_ns) == 50_000_000u64
+    }
 }
 
 test "two engines on loopback watch together: what one says the other hears, until it stops" {

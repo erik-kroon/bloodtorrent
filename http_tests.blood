@@ -1,5 +1,43 @@
-/// What the routes for watching together read from a request, and what they answer.
+/// The HTTP listeners and the routes for watching together.
 namespace torr.http
+
+test "a listener wakes for a request just before it waits and again from another thread" {
+    provide { std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let signal = ListenerSignal.new()
+        defer signal.close()
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        assert signal.attach(mut poll)
+        signal.wake()
+        signal.wake()
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(500_000_000u64))? == 1u64
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(0u64))? == 0u64
+        scope {
+            let send = fork { signal.wake() }
+            let got = std.sys.Poll.wait(mut poll, mut events, .Some(500_000_000u64)) ?? 0u64
+            std.tasks.Task.join_ok(move send)
+            assert got == 1u64
+        }
+    }
+}
+
+test "the listener can fall back to a timeout, and a late wake after close is harmless" {
+    provide { std.sys.Poll.Live } {
+        let signal = ListenerSignal.new()
+        defer signal.close()
+        signal.wake()
+        let busy = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut busy) ?? () }
+        let other = std.sys.Poller.waker(mut busy, std.sys.Token { raw: 99u64 })?
+        defer std.sys.Waker.release(move other)
+        assert !signal.attach(mut busy)
+        let poll = std.sys.Poll.open()?
+        assert signal.attach(mut poll)
+        std.sys.Poll.close(mut poll)?
+        signal.wake()
+    }
+}
 
 test "the peers to dial are IPv4 addresses with a port, each once, and a body that names more than 50 or none is refused" {
     let .Some(peers) = peers_in(b"{\"peers\":[\"1.2.3.4:6881\",\" 10.0.0.2:51413 \",\"1.2.3.4:6881\",\"[::1]:6881\",\"host.example:80\",\"5.6.7.8\",\"5.6.7.8:0\",\"0.0.0.0:1\",\"9.9.9.9:70000\",7,null]}") else { fail NotFound {} }
