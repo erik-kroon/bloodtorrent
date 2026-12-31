@@ -3008,6 +3008,20 @@ priv fn call_absent(mut r: Reactor, mut poll: std.sys.Poller, tidx: u64) needs {
     for cp in r.torrents[tidx].known_peers.clone() { dial_peer(mut r, mut poll, tidx, cp) }
 }
 
+/// A quiet engine only needs a fresh uptime once a second. The listener, commands,
+/// discovery and verified pieces all wake the poller themselves. Keep the usual
+/// cadence for bound interfaces, live peers, active torrents and pending work.
+priv fn reactor_wait_ns(r: Reactor, benchmark: bool, now_ns: u64) -> u64 {
+    if benchmark { return 10_000_000u64 }
+    // Do not extend the interval until this turn's changes have reached readers.
+    if r.last_snap_ns != now_ns || r.loopback_only || r.config.bind_interface is .Some(_) ||
+        !r.together_heard.is_empty() || r.bufs.has_spares() || r.peers.any({ p => p.alive }) ||
+        r.torrents.any({ t => t.alive && ((!t.paused && !t.finished) || t.speed_win_bytes > 0u64 || t.download_bps > 0u64) }) {
+        return 50_000_000u64
+    }
+    1_000_000_000u64
+}
+
 /// Main kqueue reactor event loop.
 pub fn run_reactor_loop(
     mut r: Reactor,
@@ -3169,7 +3183,7 @@ pub fn run_reactor_loop(
             }
         }
 
-        let wait_ns: u64 = if stop_on_first_finished { 10_000_000u64 } else { 50_000_000u64 }
+        let wait_ns = reactor_wait_ns(r, stop_on_first_finished, now_ns)
         let nev = try {
             std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))?
         } catch {

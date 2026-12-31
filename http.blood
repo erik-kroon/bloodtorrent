@@ -27,6 +27,49 @@ pub struct ServerContext {
     pub ffmpeg_path: Option<str>
     pub ffprobe_path: Option<str>
     pub home_dir: str
+    pub http_signal: ListenerSignal = ListenerSignal.new()
+    pub cast_signal: ListenerSignal = ListenerSignal.new()
+}
+
+pub fn ServerContext.close(move ctx: ServerContext) {
+    let ServerContext { http_signal, cast_signal, .. } = move ctx
+    http_signal.close()
+    cast_signal.close()
+}
+
+/// A last wake can fail. Check again before a caller waiting for a port gives up.
+pub const LISTENER_BACKSTOP_NS: u64 = 500_000_000u64
+
+/// Each listener owns its poller. Attach before reading the flags, so that a change
+/// either shows in the first read or wakes the poller, even before its first wait.
+pub struct ListenerSignal {
+    priv waker: std.sync.Mutex<Option<std.sys.Waker>>
+}
+
+fn ListenerSignal.new() -> ListenerSignal {
+    ListenerSignal { waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None) }
+}
+
+pub fn ListenerSignal.attach(signal: ListenerSignal, mut poll: std.sys.Poller) -> bool {
+    let next: Option<std.sys.Waker> = try std.sys.Poller.waker(mut poll, std.sys.Token { raw: 30u64 })
+    let .Some(w) = move next else { return false }
+    defer std.sys.Waker.release(move w)
+    let old = signal.waker.with { mut slot => std.mem.replace(mut slot, .Some(w.share())) }
+    if move old is .Some(prev) { std.sys.Waker.release(move prev) }
+    true
+}
+
+fn ListenerSignal.wake(signal: ListenerSignal) {
+    // A waker must be rung and released outside the lock.
+    let copy: Option<std.sys.Waker> = signal.waker.with { mut slot =>
+        match slot { .Some(w) => .Some(w.share()), .None => .None }
+    }
+    if move copy is .Some(w) { w.wake(); std.sys.Waker.release(move w) }
+}
+
+fn ListenerSignal.close(move signal: ListenerSignal) {
+    let ListenerSignal { waker } = move signal
+    if std.sync.Mutex.into_inner(move waker) is .Some(w) { std.sys.Waker.release(move w) }
 }
 
 /// RFC 9110 Range selection.
@@ -599,10 +642,14 @@ priv fn serve_file_stream(
         torr.sys.enable_rdahead(file_fd.borrow().raw_fd())
     }
 
-    // Increment active_streams counter
-    std.sync.Shared.with_mutex(handle.shared, { mut st => st.active_streams += 1u64 })
+    // Readers can start and finish while the reactor sleeps.
+    std.sync.Shared.with_mutex(handle.shared, { mut st =>
+        st.active_streams += 1u64
+        st.snapshot.active_streams = st.active_streams
+    })
     defer std.sync.Shared.with_mutex(handle.shared, { mut st =>
         if st.active_streams > 0u64 { st.active_streams -= 1u64 }
+        st.snapshot.active_streams = st.active_streams
     })
 
     // FAST PATH: Finished file -> ZERO-COPY kernel `std.os.sendfile()`!!
@@ -973,6 +1020,7 @@ priv fn ensure_local_http_url(
         return ctx.base_url.clone()
     }
     want_local_http.with { a => a.store(true, std.sync.Ordering.Release) }
+    ctx.http_signal.wake()
     for _ in 0u64..60u64 {
         let p = local_http_port.with { a => a.load(std.sync.Ordering.Acquire) }
         if p > 0u64 {
@@ -1895,6 +1943,7 @@ priv fn send_to_tv(
 
     // Spin up the ephemeral LAN Cast media server on demand (0 LAN ports open at idle!)
     want_cast_srv.with { a => a.store(true, std.sync.Ordering.Release) }
+    ctx.cast_signal.wake()
     let cast_port: u16 = 0u16
     for _ in 0u64..80u64 {
         cast_port = std.sync.Shared.with_mutex(cast_state, { mut s => s.cast_port })
@@ -2409,6 +2458,7 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
         home_dir: move home_dir,
     }
 
+    defer ctx.close()
     let cast_state = std.sync.Shared.new_mutex(torr.cast.CastSession.empty(0u16))
     defer std.sync.Shared.release_mutex(move cast_state)
     let want_local_http = std.sync.Shared.new_atomic<bool>(false)
@@ -2575,7 +2625,7 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
                                 defer std.sync.Shared.release_atomic(move wcs)
                                 defer std.sync.Shared.release_atomic(move sf_c)
                                 if !loopback_only {
-                                    torr.cast.run_cast_http_server(cs, lhp, wcs, sf_c)
+                                    torr.cast.run_cast_http_server(cs, lhp, wcs, sf_c, ctx.cast_signal)
                                 }
                             }
 
@@ -2605,6 +2655,8 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
                             torr.engine.run_reactor_loop(mut reactor, mut poll, crx, wrx, verify_tx, dnrx, disc_tx, shared, false)
 
                             stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }
+                            ctx.http_signal.wake()
+                            ctx.cast_signal.wake()
                             let final_cast = std.sync.Shared.with_mutex(cast_state, { mut s => s.clone() })
                             torr.cast.cleanup_session_media(final_cast)
                             std.tasks.Task.join_ok(move http_task)
@@ -2645,6 +2697,7 @@ priv fn run_http_server(
 ) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.os.Libc, torr.sys.OsExt } {
     let accept_poll = try { std.sys.Poll.open()? } catch { _ => return }
     defer { std.sys.Poll.close(mut accept_poll) ?? () }
+    let can_wake = ctx.http_signal.attach(mut accept_poll)
     let http_raw = init_http_raw
     if http_raw >= 0i32 {
         let _ = try { std.sys.Poll.register(mut accept_poll, http_raw, std.sys.Token { raw: 10u64 }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
@@ -2727,7 +2780,8 @@ priv fn run_http_server(
                     break
                 }
                 // Lazily open an ephemeral loopback HTTP port (127.0.0.1:0) ONLY when an unfinished stream requests it!
-                if http_raw < 0i32 && (want_local_http.with { a => a.load(std.sync.Ordering.Acquire) }) {
+                let requested = http_raw < 0i32 && (want_local_http.with { a => a.load(std.sync.Ordering.Acquire) })
+                if requested {
                     let laddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433u32), 0u16)
                     let lopt: Option<std.os.Fd> = try {
                         Option<std.os.Fd>.Some(std.sys.Net.listen(laddr, std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 })?)
@@ -2753,7 +2807,9 @@ priv fn run_http_server(
                     }
                 }
 
-                let nev = try { std.sys.Poll.wait(mut accept_poll, mut evs, .Some(25_000_000u64))? } catch { _ => 0u64 }
+                // Retry a failed bind promptly. Otherwise a socket, signal, or request wakes us.
+                let retry = !can_wake || (requested && http_raw < 0i32)
+                let nev = try { std.sys.Poll.wait(mut accept_poll, mut evs, .Some(if retry { 25_000_000u64 } else { LISTENER_BACKSTOP_NS }))? } catch { _ => 0u64 }
                 for i in 0u64..nev {
                     let tok = evs[i].token.raw
                     if tok == 11u64 {

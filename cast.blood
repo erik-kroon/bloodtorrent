@@ -1606,7 +1606,10 @@ pub fn open_cast_listener() -> (i32, u16) needs { std.sys.Net } {
         _ => return (-1i32, 0u16),
     }
     let port = try { std.sys.Net.local_port(lfd)? } catch { _ => 0u16 }
-    let _ = try { std.sys.Net.set_nonblocking(lfd, true)?; true } catch { _ => false }
+    if port == 0u16 || (try std.sys.Net.set_nonblocking(lfd, true)).is_err() {
+        std.sys.Net.close_quiet(move lfd)
+        return (-1i32, 0u16)
+    }
     (std.os.into_raw(move lfd), port)
 }
 
@@ -1898,9 +1901,11 @@ pub fn run_cast_http_server(
     local_http_port: std.sync.Shared<std.sync.Atomic<u64>>,
     want_cast_srv: std.sync.Shared<std.sync.Atomic<bool>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    signal: torr.http.ListenerSignal,
 ) needs { torr.sys.OsExt, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
     let apoll = try { std.sys.Poll.open()? } catch { _ => return }
     defer { std.sys.Poll.close(mut apoll) ?? () }
+    let can_wake = signal.attach(mut apoll)
 
     let cch = std.sync.Channel.new<i32>(32u64)
     defer std.sync.Channel.release(move cch)
@@ -2028,12 +2033,15 @@ pub fn run_cast_http_server(
                 }
 
                 if cast_raw < 0i32 {
+                    // Wait for a request or shutdown. Fall back to a short retry if binding or waiting failed.
+                    if !want && can_wake && (try std.sys.Poll.wait(mut apoll, mut evs, .Some(torr.http.LISTENER_BACKSTOP_NS))).is_ok() { continue }
                     std.time.sleep(std.time.millis(25i64))
                     continue
                 }
 
                 let nev = try { std.sys.Poll.wait(mut apoll, mut evs, .Some(50_000_000u64))? } catch { _ => 0u64 }
-                if nev == 0u64 { continue }
+                // A request or shutdown signal is not a pending connection.
+                if nev == 0u64 || !evs.any({ ev => ev.token.raw == 20u64 }) { continue }
                 loop {
                     let lfd = std.os.from_raw(cast_raw)
                     let copt: Option<std.os.Fd> = try {
